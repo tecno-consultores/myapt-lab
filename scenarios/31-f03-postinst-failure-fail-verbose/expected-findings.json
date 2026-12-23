@@ -1,0 +1,1 @@
+{"schema_version":"1.0.0","scenario":"31-f03-postinst-failure-fail-verbose","target":"myapt","expected_status":"PASS"}

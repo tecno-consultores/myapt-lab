@@ -1,0 +1,10 @@
+{
+  "schema_version": "1.0",
+  "standard": "QA-11X v3.24",
+  "tier": "enterprise",
+  "role": "ground-truth-lab",
+  "target_repo": "../myapt",
+  "docker_only": true,
+  "max_concurrent_containers": 1,
+  "zero_footprint": true
+}

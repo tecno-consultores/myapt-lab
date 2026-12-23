@@ -1,0 +1,6 @@
+# myapt-lab
+> QA-11X v3.24 Ground-Truth Laboratory for myapt (Zero-Footprint, Rule Zero, 32 Scenarios).
+
+- Entry: `./harness/run-lab.sh --json all && ./harness/run-lab.sh clean`
+- Architecture: `architecture/myapt-lab.calm.json`
+- Target: `../myapt` (mounted `:ro`, verified unchanged via SHA-256 before/after)

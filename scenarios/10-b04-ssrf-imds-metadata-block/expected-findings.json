@@ -1,0 +1,1 @@
+{"schema_version":"1.0.0","scenario":"10-b04-ssrf-imds-metadata-block","target":"myapt","expected_status":"PASS"}

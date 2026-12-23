@@ -1,0 +1,155 @@
+{
+  "$schema": "https://calm.finos.org/release/1.2/meta/calm.json",
+  "metadata": [
+    {
+      "qa-11x": {
+        "standard": "QA-11X v3.24",
+        "version": "0.1.0",
+        "project": "myapt-lab",
+        "tier": "enterprise",
+        "owner": "Tecno Consultores"
+      }
+    }
+  ],
+  "unique-id": "myapt-lab-architecture",
+  "name": "myapt-lab Ground-Truth Verification Architecture",
+  "description": "Zero-footprint offline Ground-Truth laboratory exercising myapt (:ro) against 32 scenarios across Dual-UX/JSON, anti-SSRF/config hardening, parallel/Range SHA-256 staging, OpenPGP v4 + Release probe + DEB822, HostGrid Day-2 guardrails, and unmocked offline APT/dpkg execution.",
+  "nodes": [
+    {
+      "unique-id": "lab-orchestrator",
+      "node-type": "actor",
+      "name": "Host Bash Rule-Zero Orchestrator",
+      "description": "Serialized single-container host runner enforcing QA_MAX_CONCURRENT_CONTAINERS=1, Zero-Footprint SHA-256, and Dual-UX JSON output.",
+      "interfaces": [
+        {
+          "unique-id": "cli-runner"
+        }
+      ]
+    },
+    {
+      "unique-id": "ephemeral-verifier",
+      "node-type": "service",
+      "name": "Ephemeral Non-Root Python Verifier",
+      "description": "Read-only non-root offline Python container running harness/verify-lab.py with local HTTP stubs and isolated APT/dpkg repositories.",
+      "interfaces": [
+        {
+          "unique-id": "verifier-exec"
+        },
+        {
+          "unique-id": "upstream-ro-mount"
+        },
+        {
+          "unique-id": "sandbox-rw-mount"
+        }
+      ]
+    },
+    {
+      "unique-id": "upstream-myapt",
+      "node-type": "system",
+      "name": "Sibling myapt Repository (:ro)",
+      "description": "Immutable read-only mount of ../myapt with .env* masked via /dev/null and verified via pre/post SHA-256.",
+      "interfaces": [
+        {
+          "unique-id": "posix-ro"
+        }
+      ]
+    },
+    {
+      "unique-id": "disposable-sandbox",
+      "node-type": "database",
+      "name": "Disposable /tmp/myapt-lab-sandbox",
+      "description": "Ephemeral per-scenario local .deb repos, staging dirs, and 0600 logs purged by clean-sandbox.sh.",
+      "interfaces": [
+        {
+          "unique-id": "posix-tmp"
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "unique-id": "rel-orch-verifier",
+      "description": "Orchestrator launches single pinned Python verifier container with --network none --read-only --cap-drop=ALL.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "lab-orchestrator",
+            "interfaces": [
+              "cli-runner"
+            ]
+          },
+          "destination": {
+            "node": "ephemeral-verifier",
+            "interfaces": [
+              "verifier-exec"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-verifier-upstream",
+      "description": "Verifier invokes and imports myapt directly from :ro upstream mount.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "ephemeral-verifier",
+            "interfaces": [
+              "upstream-ro-mount"
+            ]
+          },
+          "destination": {
+            "node": "upstream-myapt",
+            "interfaces": [
+              "posix-ro"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-verifier-sandbox",
+      "description": "Verifier writes disposable APT repos, staging artifacts, and logs strictly under /tmp sandbox.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "ephemeral-verifier",
+            "interfaces": [
+              "sandbox-rw-mount"
+            ]
+          },
+          "destination": {
+            "node": "disposable-sandbox",
+            "interfaces": [
+              "posix-tmp"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "controls": {
+    "rule-zero-isolation": {
+      "description": "Non-root, read-only rootfs, cap_drop ALL, network none, 0 docker.sock, QA_MAX_CONCURRENT_CONTAINERS=1.",
+      "requirements": [
+        {
+          "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
+          "config": {
+            "control-id": "myapt-lab:rule-zero-isolation"
+          }
+        }
+      ]
+    },
+    "zero-footprint-ro": {
+      "description": "Upstream repo mounted :ro with SHA-256 tree verification before/after and .env* /dev/null masking.",
+      "requirements": [
+        {
+          "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
+          "config": {
+            "control-id": "myapt-lab:zero-footprint-ro"
+          }
+        }
+      ]
+    }
+  }
+}

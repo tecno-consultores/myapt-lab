@@ -1,0 +1,1 @@
+{"schema_version":"1.0.0","scenario":"20-d02-debian-suite-probe-and-zstd-block","target":"myapt","expected_status":"PASS"}

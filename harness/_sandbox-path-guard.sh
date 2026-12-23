@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Shared path containment and anti-symlink guard for QA-11X Ground-Truth Lab sandboxes.
+
+# Usage: resolve_and_validate_sandbox_dest <raw_path> <lab_root> <out_var> [label]
+resolve_and_validate_sandbox_dest() {
+  local raw="$1"
+  local lab_root="$2"
+  local out_var="$3"
+  local label="${4:-sandbox destination}"
+
+  if [ -z "${raw}" ] || [[ "${raw}" == *$'\n'* ]] || [[ "${raw}" != /* ]] || [[ "${raw}" == *".."* ]] || [[ "${raw}" == *"/./"* ]] || [[ "${raw}" == *"/." ]]; then
+    echo "ERROR: Refusing unsafe ${label}: '${raw}'" >&2
+    return 1
+  fi
+
+  local norm="${raw}"
+  while [[ "${norm}" == *"//"* ]]; do
+    norm="${norm//\/\//\/}"
+  done
+  while [[ "${norm}" == */ && "${norm}" != "/" ]]; do
+    norm="${norm%/}"
+  done
+
+  local canon_tmp canon_lab
+  canon_tmp="$(cd -P /tmp && pwd)"
+  canon_lab="$(cd -P "${lab_root}" && pwd)"
+
+  if [ -z "${norm}" ] || [ "${norm}" = "/" ] || [ "${norm}" = "/tmp" ] || [ "${norm}" = "${canon_tmp}" ] || [ "${norm}" = "${HOME:-}" ] || [ "${norm}" = "${lab_root}" ] || [ "${norm}" = "${canon_lab}" ]; then
+    echo "ERROR: Refusing unsafe ${label}: '${raw}'" >&2
+    return 1
+  fi
+
+  local canon_base="" rel_tail="" allow_kind=""
+  if [[ "${norm}" == /tmp/* ]]; then
+    canon_base="${canon_tmp}"
+    rel_tail="${norm#/tmp/}"
+    allow_kind="tmp"
+  elif [[ "${norm}" == "${canon_tmp}/"* ]]; then
+    canon_base="${canon_tmp}"
+    rel_tail="${norm#"${canon_tmp}/"}"
+    allow_kind="tmp"
+  elif [ "${norm}" = "${lab_root}/.sandbox" ] || [[ "${norm}" == "${lab_root}/.sandbox/"* ]]; then
+    canon_base="${canon_lab}"
+    rel_tail="${norm#"${lab_root}/"}"
+    allow_kind="lab_sandbox"
+  elif [ "${norm}" = "${canon_lab}/.sandbox" ] || [[ "${norm}" == "${canon_lab}/.sandbox/"* ]]; then
+    canon_base="${canon_lab}"
+    rel_tail="${norm#"${canon_lab}/"}"
+    allow_kind="lab_sandbox"
+  else
+    echo "ERROR: ${label} must live under /tmp/ or ${lab_root}/.sandbox: '${norm}'" >&2
+    return 1
+  fi
+
+  if [ -z "${rel_tail}" ]; then
+    echo "ERROR: Refusing unsafe ${label}: '${raw}'" >&2
+    return 1
+  fi
+
+  local -a segments=()
+  IFS='/' read -r -a segments <<<"${rel_tail}"
+  local cur="${canon_base}"
+  local seg
+  for seg in "${segments[@]}"; do
+    if [ -z "${seg}" ] || [ "${seg}" = "." ] || [ "${seg}" = ".." ]; then
+      echo "ERROR: Refusing unsafe ${label}: '${raw}'" >&2
+      return 1
+    fi
+    cur="${cur}/${seg}"
+    if [ -L "${cur}" ]; then
+      echo "ERROR: Refusing symlink segment '${cur}' in ${label}: '${raw}'" >&2
+      return 1
+    fi
+  done
+
+  local resolved="${canon_base}/${rel_tail}"
+  local probe="${resolved}"
+  while [ "${probe}" != "/" ] && [ ! -e "${probe}" ]; do
+    probe="${probe%/*}"
+    [ -n "${probe}" ] || probe="/"
+  done
+  if [ "${probe}" != "${canon_base}" ] && [ -L "${probe}" ]; then
+    echo "ERROR: Refusing symlink ancestor '${probe}' in ${label}: '${raw}'" >&2
+    return 1
+  fi
+  local dir_to_resolve="${probe}"
+  if [ ! -d "${dir_to_resolve}" ]; then
+    dir_to_resolve="${dir_to_resolve%/*}"
+    [ -n "${dir_to_resolve}" ] || dir_to_resolve="/"
+  fi
+
+  local canon_existing
+  canon_existing="$(cd -P "${dir_to_resolve}" && pwd)"
+  if [ "${allow_kind}" = "tmp" ]; then
+    if [ "${canon_existing}" != "${canon_tmp}" ] && [[ "${canon_existing}" != "${canon_tmp}/"* ]]; then
+      echo "ERROR: Resolved ${label} escapes ${canon_tmp}: '${canon_existing}'" >&2
+      return 1
+    fi
+  else
+    if [ "${canon_existing}" != "${canon_lab}" ] && [ "${canon_existing}" != "${canon_lab}/.sandbox" ] && [[ "${canon_existing}" != "${canon_lab}/.sandbox/"* ]]; then
+      echo "ERROR: Resolved ${label} escapes ${canon_lab}/.sandbox: '${canon_existing}'" >&2
+      return 1
+    fi
+  fi
+
+  printf -v "${out_var}" '%s' "${resolved}"
+}

@@ -1,0 +1,1 @@
+{"schema_version":"1.0.0","scenario":"22-d04-openpgp-crc24-and-fingerprint-mismatch","target":"myapt","expected_status":"PASS"}
