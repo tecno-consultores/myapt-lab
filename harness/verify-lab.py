@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026 Jesus Palencia <sinfallas@gmail.com> (Creado en Tecno Consultores)
-"""Ground-Truth Lab Verifier for myapt (QA-LAB-11X-STD, 32 scenarios across Groups A-F)."""
+"""Ground-Truth Lab Verifier for myapt (QA-LAB-11X-STD, 35 scenarios across Groups A-F)."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ SANDBOX = Path(os.environ.get("LAB_SANDBOX_DIR", "/sandbox"))
 SRC_DIR = UPSTREAM / "src"
 sys.path.insert(0, str(SRC_DIR))
 
+from myapt import __version__ as MYAPT_VERSION
 from myapt.agent_init import MARKER_START, MAX_SNIPPET_BYTES
 from myapt.apt_runner import (
     AptExecCall,
@@ -40,6 +41,7 @@ from myapt.models import (
     DownloadConfig,
     DownloadItem,
     GlobalOptions,
+    HoldRequest,
     HostGridConfig,
     InstallRequest,
     LoggingConfig,
@@ -54,11 +56,12 @@ from myapt.openpgp import (
     compute_v4_fingerprint_from_body,
     verify_armored_key_fingerprint,
 )
-from myapt.ops import OpsEnv, op_install
+from myapt.ops import OpsEnv, op_hold, op_install, op_unhold
 from myapt.planner import PlanRequest, simulate_plan
 from myapt.reporting import serialize_json
 from myapt.repos import RepoEnv, add_ppa, remove_ppa
 from myapt.safety import enforce_plan_guards, enforce_pre_mutation_guards
+from myapt.views import SystemProbe, view_context, view_list
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 LOOPBACK_HTTP_POLICY = NetPolicy(
@@ -215,7 +218,17 @@ def a01_cli_help_latency() -> None:
     assert proc.returncode == 0, proc.stderr
     assert elapsed <= 2.0, f"--help took {elapsed:.2f}s (> 2.0s)"
     _assert_no_ansi(proc.stdout)
-    for token in ("install", "upgrade", "ppa", "repo", "plan", "context", "agent-init"):
+    for token in (
+        "install",
+        "upgrade",
+        "hold",
+        "unhold",
+        "ppa",
+        "repo",
+        "plan",
+        "context",
+        "agent-init",
+    ):
         assert token in proc.stdout
     assert "bootstrap" not in proc.stdout.lower()
 
@@ -239,7 +252,8 @@ def a03_env_myapt_json_contract() -> None:
     assert doc["schema_version"] == "1.0"
     assert doc["ok"] is True
     assert doc["exit_code"] == 0
-    assert doc["data"]["version"] == "0.1.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", MYAPT_VERSION)
+    assert doc["data"]["version"] == MYAPT_VERSION
     assert doc["data"]["schema_version"] == "1.0"
     assert "subcommands" in doc["data"] and "exit_codes" in doc["data"]
 
@@ -260,9 +274,11 @@ def a04_context_budget_4kb() -> None:
         "dpkg_healthy",
         "dpkg_zstd_supported",
         "active_locks",
+        "held_count",
         "hostgrid_enrolled",
     ):
         assert key in doc["data"], f"Missing key {key} in context"
+    assert isinstance(doc["data"]["held_count"], int)
 
 
 def a05_quiet_ok_and_minification() -> None:
@@ -887,7 +903,7 @@ def e05_hostgrid_day2_gate() -> None:
             respect_governance=True, agent_config_path=str(agent_cfg)
         )
     )
-    for blocked_cmd in ("upgrade", "remove", "autoremove"):
+    for blocked_cmd in ("upgrade", "remove", "autoremove", "fix", "hold", "unhold"):
         try:
             enforce_pre_mutation_guards(
                 cfg,
@@ -1044,6 +1060,7 @@ def _isolated_apt_env(work_dir: Path, repo_url: str) -> tuple[OpsEnv, Path, Path
             allow_loopback=True,
         ),
         extra_apt_args=extra_apt,
+        extra_dpkg_args=(f"--admindir={dpkg_adm}",),
     )
     return ops_env, rootfs, status_file, cache_dir
 
@@ -1188,6 +1205,131 @@ def f04_agent_init_write_and_check() -> None:
     assert json.loads(p3.stdout)["data"]["present"] is True
 
 
+def f05_real_hold_unhold_and_list_held() -> None:
+    base = SANDBOX / "33-f05-real-hold-unhold-and-list-held"
+    repo_dir, _deb = _build_local_offline_repo(base, "lab-holdpkg")
+    with _serve_http(_StaticRepoHandler, repo_root=repo_dir) as (url, _srv):
+        ops_env, _rootfs, _status, _cache = _isolated_apt_env(base, url)
+        cfg = MyAptConfig(
+            download=DownloadConfig(workers=2),
+            logging=LoggingConfig(dir=str(base / "aptroot" / "logs")),
+        )
+        inst = op_install(
+            InstallRequest(packages=("lab-holdpkg",), update=True),
+            cfg,
+            env=ops_env,
+        )
+        assert inst["installed"] == 1
+
+        held = op_hold(HoldRequest(("lab-holdpkg",)), cfg, env=ops_env)
+        assert held["changed"] == ["lab-holdpkg"]
+        assert held["held_count"] == 1
+
+        probe = SystemProbe(
+            sources_list_path=base / "aptroot" / "etc" / "sources.list",
+            sources_dir=base / "aptroot" / "etc" / "sources.list.d",
+            lock_paths=(),
+            extra_dpkg_args=ops_env.extra_dpkg_args,
+        )
+        listed = view_list("held", probe=probe)
+        assert listed["filter"] == "held"
+        assert listed["count"] == 1
+        assert listed["items"][0]["name"] == "lab-holdpkg"
+        assert listed["items"][0]["version"] == "1.0.0"
+        assert view_context(cfg, probe)["held_count"] == 1
+
+        try:
+            op_hold(HoldRequest(("lab-missing-pkg",)), cfg, env=ops_env)
+        except MyAptError as exc:
+            assert exc.exit_code == ExitCode.USAGE_ERROR
+            assert exc.data["missing"] == ["lab-missing-pkg"]
+        else:
+            raise AssertionError("Missing package hold did not fail closed")
+        assert view_list("held", probe=probe)["count"] == 1
+
+        unheld = op_unhold(HoldRequest(("lab-holdpkg",)), cfg, env=ops_env)
+        assert unheld["changed"] == ["lab-holdpkg"]
+        assert unheld["held_count"] == 0
+        assert view_list("held", probe=probe)["count"] == 0
+
+
+def f06_hold_guardrails_readonly_nonroot_hostgrid() -> None:
+    p_list = _run_cli(
+        ["list", "--held", "--json"],
+        env_extra={"MYAPT_READ_ONLY": "1"},
+    )
+    assert p_list.returncode == 0, p_list.stdout + p_list.stderr
+    assert json.loads(p_list.stdout)["data"]["filter"] == "held"
+
+    p_ro = _run_cli(
+        ["hold", "curl", "--json"],
+        env_extra={"MYAPT_READ_ONLY": "1"},
+    )
+    assert p_ro.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
+    assert json.loads(p_ro.stdout)["ok"] is False
+
+    p_nonroot = _run_cli(["unhold", "curl", "--json"])
+    assert p_nonroot.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
+
+    p_inj = _run_cli(["hold", "--", "-oBad=1", "--json"])
+    assert p_inj.returncode == int(ExitCode.USAGE_ERROR)
+
+
+def f07_trixie_and_resolute_ppa_matrix() -> None:
+    base = SANDBOX / "35-f07-trixie-and-resolute-ppa-matrix"
+    trixie_os = base / "os-trixie"
+    trixie_os.write_text(
+        'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n', encoding="utf-8"
+    )
+    resolute_os = base / "os-resolute"
+    resolute_os.write_text(
+        'ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=resolute\nUBUNTU_CODENAME=resolute\n',
+        encoding="utf-8",
+    )
+    armor, fpr = _make_synthetic_openpgp_key(b"matrix-trixie-resolute-key")
+    private_proxy_cfg = MyAptConfig(
+        download=DownloadConfig(proxy="http://192.168.1.10:3142")
+    )
+    with _serve_http(
+        _PpaStubHandler, suites={"noble", "resolute"}, fpr=fpr, armor=armor, probes=[]
+    ) as (url, _srv):
+        trixie_env = RepoEnv(
+            os_release_path=trixie_os,
+            sources_list_path=base / "trixie.list",
+            sources_dir=base / "trixie.d",
+            keyrings_dir=base / "trixie-keys",
+            policy=LOOPBACK_HTTP_POLICY,
+            launchpad_api_base=url,
+            ppa_archive_base=url,
+            keyserver_base=url,
+            runner=_fake_dpkg_runner("1.22.6", True),
+        )
+        trixie_res = add_ppa(
+            PpaAddRequest(slug="sinfallas/stuff"), private_proxy_cfg, env=trixie_env
+        )
+        assert trixie_res["suite"] == "noble"
+        assert trixie_res["suite_source"] == "non_ubuntu_probe"
+        assert trixie_res["fingerprint"] == fpr
+
+        resolute_env = RepoEnv(
+            os_release_path=resolute_os,
+            sources_list_path=base / "resolute.list",
+            sources_dir=base / "resolute.d",
+            keyrings_dir=base / "resolute-keys",
+            policy=LOOPBACK_HTTP_POLICY,
+            launchpad_api_base=url,
+            ppa_archive_base=url,
+            keyserver_base=url,
+            runner=_fake_dpkg_runner("1.22.6", True),
+        )
+        resolute_res = add_ppa(
+            PpaAddRequest(slug="sinfallas/stuff"), private_proxy_cfg, env=resolute_env
+        )
+        assert resolute_res["suite"] == "resolute"
+        assert resolute_res["suite_source"] == "ubuntu_autodetect"
+        assert resolute_res["fingerprint"] == fpr
+
+
 SCENARIOS: list[tuple[str, Callable[[], None]]] = [
     ("01-a01-cli-help-latency", a01_cli_help_latency),
     ("02-a02-human-compact-default", a02_human_compact_default),
@@ -1230,6 +1372,12 @@ SCENARIOS: list[tuple[str, Callable[[], None]]] = [
     ("30-f02-real-offline-install-update-clean", f02_real_offline_install_update_clean),
     ("31-f03-postinst-failure-fail-verbose", f03_postinst_failure_fail_verbose),
     ("32-f04-agent-init-write-and-check", f04_agent_init_write_and_check),
+    ("33-f05-real-hold-unhold-and-list-held", f05_real_hold_unhold_and_list_held),
+    (
+        "34-f06-hold-guardrails-readonly-nonroot-hostgrid",
+        f06_hold_guardrails_readonly_nonroot_hostgrid,
+    ),
+    ("35-f07-trixie-and-resolute-ppa-matrix", f07_trixie_and_resolute_ppa_matrix),
 ]
 
 

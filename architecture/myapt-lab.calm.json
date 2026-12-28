@@ -4,7 +4,7 @@
     {
       "qa-11x": {
         "standard": "QA-11X v3.24",
-        "version": "0.1.0",
+        "version": "0.2.0",
         "project": "myapt-lab",
         "tier": "enterprise",
         "owner": "Tecno Consultores"
@@ -13,7 +13,7 @@
   ],
   "unique-id": "myapt-lab-architecture",
   "name": "myapt-lab Ground-Truth Verification Architecture",
-  "description": "Zero-footprint offline Ground-Truth laboratory exercising myapt (:ro) against 32 scenarios across Dual-UX/JSON, anti-SSRF/config hardening, parallel/Range SHA-256 staging, OpenPGP v4 + Release probe + DEB822, HostGrid Day-2 guardrails, and unmocked offline APT/dpkg execution.",
+  "description": "Zero-footprint offline Ground-Truth laboratory exercising myapt (:ro) against 35 scenarios across Dual-UX/JSON, anti-SSRF/config hardening, parallel/Range SHA-256 staging, OpenPGP v4 + Release probe + DEB822, HostGrid Day-2 guardrails, unmocked offline APT/dpkg/apt-mark hold execution, and Debian 13 (trixie) / Ubuntu 26.04 (resolute) matrix.",
   "nodes": [
     {
       "unique-id": "lab-orchestrator",
@@ -131,22 +131,43 @@
   "controls": {
     "rule-zero-isolation": {
       "description": "Non-root, read-only rootfs, cap_drop ALL, network none, 0 docker.sock, QA_MAX_CONCURRENT_CONTAINERS=1.",
+      "nodes": [
+        "lab-orchestrator",
+        "ephemeral-verifier",
+        "disposable-sandbox"
+      ],
+      "relationships": [
+        "rel-orch-verifier",
+        "rel-verifier-sandbox"
+      ],
       "requirements": [
         {
           "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
           "config": {
-            "control-id": "myapt-lab:rule-zero-isolation"
+            "control-id": "myapt-lab:rule-zero-isolation",
+            "name": "Rule Zero Non-Root Ephemeral Execution",
+            "description": "Serialized single non-root read-only offline container execution with cap_drop ALL and zero docker.sock mount."
           }
         }
       ]
     },
     "zero-footprint-ro": {
       "description": "Upstream repo mounted :ro with SHA-256 tree verification before/after and .env* /dev/null masking.",
+      "nodes": [
+        "lab-orchestrator",
+        "ephemeral-verifier",
+        "upstream-myapt"
+      ],
+      "relationships": [
+        "rel-verifier-upstream"
+      ],
       "requirements": [
         {
           "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
           "config": {
-            "control-id": "myapt-lab:zero-footprint-ro"
+            "control-id": "myapt-lab:zero-footprint-ro",
+            "name": "Zero-Footprint Read-Only Upstream Verification",
+            "description": "Verify identical pre/post SHA-256 tree digest of ../myapt mounted :ro with .env* files masked via /dev/null."
           }
         }
       ]

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Zero-dependency Rule Zero Ground-Truth Lab runner (QA-LAB-11X-STD, 32 scenarios, Zero-Footprint SHA-256).
+# Zero-dependency Rule Zero Ground-Truth Lab runner (QA-LAB-11X-STD, 35 scenarios, Zero-Footprint SHA-256).
 set -euo pipefail
 
 SECONDS=0
@@ -40,7 +40,7 @@ Global options (QA-AI-TOKEN-ECON-01):
 Commands:
   sandbox [--scenario <name>]   Copy immutable scenarios into disposable sandbox
   scenario <name>               Run a single scenario in ephemeral non-root Docker (:ro upstream)
-  all                           Run all 32 Ground-Truth scenarios sequentially
+  all                           Run all 35 Ground-Truth scenarios sequentially
   clean                         Safely purge disposable sandbox
   help                          Show this help message
 
