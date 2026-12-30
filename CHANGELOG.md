@@ -1,4 +1,26 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # Changelog
+
+All notable changes to **myapt-lab** are documented in this file (Keep a Changelog / SemVer).
+
+## [Unreleased]
+
+### Security
+- Hardened `harness/run-lab.sh` and `harness/_sandbox-path-guard.sh`: validated `--log-dir` (absolute, no `..`/symlinks, outside `LAB_ROOT` and `UPSTREAM_ABS`, never `/`/`/tmp`/`$HOME`), validated `CMD` before log file creation, validated `--tail` as positive integer, created log files with `umask 077`, and enforced strict post-escape UTF-8 byte caps (`<= 2048 B` PASS, `<= 8192 B` FAIL) on JSON output.
+- Hardened Ground-Truth scenarios in `harness/verify-lab.py` against `myapt` Round 2 security contracts:
+  - `18-c06`: added hermetic global-IP DNS resolver + isolated `auth.conf`/`apt.conf` paths, asserted exact `fallback_reason`, and added negative IMDS (`169.254.169.254`) and DNS-to-`fe80::1` anti-SSRF rejection checks on `apt-native` fallback.
+  - `10-b04`: switched to `https://` targets + DNS-resolved hostnames under `GLOBAL_HTTPS_POLICY` and added `fec0::1`, zone-scoped IPv6 (`fe80::1%eth0`), and `https://` TLS-in-TLS proxy tunneling rejection checks.
+  - `12-b06`: added live `execute_apt()` credentialed-proxy verification proving zero proxy leakage in `spec.env`/`spec.args`, ephemeral `0600` `-c` config isolation + `finally` deletion, and `DIRECT` env scrubbing.
+  - `22-d04`: added RFC 4880 TPK Tag 5 smuggling, old-format indeterminate length (`length_type == 3`), ASCII control char in armor headers, and duplicate Tag 6 primary-key rejection checks.
+  - `34-f06`: added real non-root CLI HostGrid Day-2 blocking checks (`hold`/`unhold`, `--allow-managed-host`) and exact `data["guardrail"]` assertions (`read_only`, `hostgrid_managed_host`, `root_required`).
+
+### Added
+- Added offline Rule Zero BATS self-test suite (`tests/harness.bats`) and `Makefile` QA targets (`qa-shell-lint`, `qa-py-lint`, `qa-selftest`, `qa-ci`, `scenario`).
+- Upgraded `harness/verify-lab.py` `main()` to reject invalid CLI arguments with exit `2` and parse/validate every `scenarios/*/expected-findings.json` manifest schema before running each scenario.
+
+### Changed
+- Migrated `.qa-11x.json` to QA-11X `schemaVersion: 3`, added QA-11X Thin-Repo connector to `AGENTS.md`, added mandatory QA-11X & secret hygiene entries to `.gitignore`, and expanded `TESTING.md` with lab self-verification gates.
 
 ## [0.2.0] - 2026-12-28
 

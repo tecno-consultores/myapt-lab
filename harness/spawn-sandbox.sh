@@ -39,7 +39,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-# shellcheck source=_sandbox-path-guard.sh
+# shellcheck source=harness/_sandbox-path-guard.sh
 source "${SCRIPT_DIR}/_sandbox-path-guard.sh"
 
 NORM_DEST=""

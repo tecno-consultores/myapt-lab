@@ -31,6 +31,7 @@ from myapt.agent_init import MARKER_START, MAX_SNIPPET_BYTES
 from myapt.apt_runner import (
     AptExecCall,
     RunnerEnv,
+    build_noninteractive_env,
     execute_apt,
     raise_on_apt_failure,
 )
@@ -50,7 +51,12 @@ from myapt.models import (
     PpaAddRequest,
     SafetyContext,
 )
-from myapt.net_guard import GLOBAL_HTTPS_POLICY, NetPolicy, validate_url
+from myapt.net_guard import (
+    GLOBAL_HTTPS_POLICY,
+    NetPolicy,
+    build_safe_opener,
+    validate_url,
+)
 from myapt.openpgp import (
     compute_crc24,
     compute_v4_fingerprint_from_body,
@@ -104,6 +110,27 @@ def _assert_no_ansi(text: str) -> None:
     assert not ANSI_RE.search(text), f"Unexpected ANSI escape in output: {text!r}"
 
 
+def _armor_openpgp_packets(
+    pkt: bytes,
+    *,
+    corrupt_crc: bool = False,
+    header_line: str = "Comment: Synthetic myapt-lab OpenPGP v4 key",
+) -> str:
+    b64 = base64.b64encode(pkt).decode("ascii")
+    wrapped = "\n".join(b64[i : i + 32] for i in range(0, len(b64), 32))
+    crc = compute_crc24(pkt)
+    if corrupt_crc:
+        crc ^= 0x0000FF
+    crc_b64 = base64.b64encode(crc.to_bytes(3, "big")).decode("ascii")
+    return (
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
+        f"{header_line}\n\n"
+        f"{wrapped}\n"
+        f"={crc_b64}\n"
+        "-----END PGP PUBLIC KEY BLOCK-----\n"
+    )
+
+
 def _make_synthetic_openpgp_key(
     seed: bytes = b"myapt-lab-v4-key",
     *,
@@ -112,20 +139,7 @@ def _make_synthetic_openpgp_key(
     body = b"\x04\x65\x00\x00\x01\x01" + hashlib.sha256(seed).digest()
     fpr = compute_v4_fingerprint_from_body(body)
     pkt = bytes([0xC0 | 6, len(body)]) + body
-    b64 = base64.b64encode(pkt).decode("ascii")
-    wrapped = "\n".join(b64[i : i + 32] for i in range(0, len(b64), 32))
-    crc = compute_crc24(pkt)
-    if corrupt_crc:
-        crc ^= 0x0000FF
-    crc_b64 = base64.b64encode(crc.to_bytes(3, "big")).decode("ascii")
-    armor = (
-        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n"
-        "Comment: Synthetic myapt-lab OpenPGP v4 key\n\n"
-        f"{wrapped}\n"
-        f"={crc_b64}\n"
-        "-----END PGP PUBLIC KEY BLOCK-----\n"
-    )
-    return armor, fpr
+    return _armor_openpgp_packets(pkt, corrupt_crc=corrupt_crc), fpr
 
 
 @contextmanager
@@ -342,24 +356,48 @@ def b03_package_injection_flag_reject() -> None:
         assert json.loads(proc.stdout)["ok"] is False
 
 
+def _static_resolver(ips: list[str]) -> Callable[[str, int], list[str]]:
+    def _resolve(_host: str, _port: int) -> list[str]:
+        return ips
+
+    return _resolve
+
+
 def b04_ssrf_imds_metadata_block() -> None:
-    bad_urls = (
-        ("http://169.254.169.254/latest/meta-data/", ["169.254.169.254"]),
-        ("http://[::ffff:169.254.169.254]/meta", ["::ffff:169.254.169.254"]),
-        ("http://[fe80::1]/meta", ["fe80::1"]),
+    bad_cases = (
+        ("https://169.254.169.254/latest/meta-data/", ["169.254.169.254"]),
+        ("https://[::ffff:169.254.169.254]/meta", ["::ffff:169.254.169.254"]),
+        ("https://[fe80::1]/meta", ["fe80::1"]),
+        ("https://[fec0::1]/site-local", ["fec0::1"]),
+        ("https://imds.invalid/latest/meta-data/", ["169.254.169.254"]),
+        ("https://linklocal.invalid/meta", ["fe80::1%eth0"]),
     )
     for policy in (GLOBAL_HTTPS_POLICY, DOWNLOAD_LAN_POLICY):
-        for url, ips in bad_urls:
+        for url, ips in bad_cases:
             try:
-                validate_url(url, policy, resolver=lambda _h, _p, ips=ips: ips)
+                validate_url(url, policy, resolver=_static_resolver(ips))
             except MyAptError as exc:
                 assert exc.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
             else:
-                raise AssertionError(f"Metadata URL was NOT blocked: {url}")
+                raise AssertionError(f"Metadata/SSRF URL was NOT blocked: {url}")
+
+    # HTTPS target via https:// proxy (TLS-in-TLS) MUST fail closed before dialing
+    opener = build_safe_opener(
+        NetPolicy(require_https=True, allow_private_lan=True),
+        proxy_url="https://192.168.1.10:3142",
+        resolver=_static_resolver(["192.168.1.10"]),
+    )
+    try:
+        opener.open("https://deb.debian.org/debian/Release", timeout=5)
+    except MyAptError as exc:
+        assert exc.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        assert "TLS-in-TLS" in exc.message
+    else:
+        raise AssertionError("HTTPS-over-HTTPS TLS-in-TLS proxy was NOT blocked")
 
 
 def b05_rfc1918_mirror_allowed_in_downloader() -> None:
-    lan_resolver = lambda _h, _p: ["192.168.1.10"]
+    lan_resolver = _static_resolver(["192.168.1.10"])
     try:
         validate_url(
             "https://mirror.lan/repo", GLOBAL_HTTPS_POLICY, resolver=lan_resolver
@@ -380,22 +418,60 @@ def b06_proxy_credential_redaction() -> None:
     base = SANDBOX / "12-b06-proxy-credential-redaction"
     secret_pass = "FAKE_TEST_ONLY_PROXY_PASS_991"
     secret_tok = "FAKE_TEST_ONLY_BEARER_TOKEN_772"
-    raw = (
-        f"Proxy http://svcuser:{secret_pass}@192.168.1.10:3142 "
-        f"Authorization: Bearer {secret_tok}"
-    )
+    proxy_url = f"http://svcuser:{secret_pass}@192.168.1.10:3142"
+    raw = f"Proxy {proxy_url} Authorization: Bearer {secret_tok}"
     scrubbed = redact_secrets(raw)
     assert secret_pass not in scrubbed
     assert secret_tok not in scrubbed
 
     log_dir = base / "logs"
-    cfg = MyAptConfig(logging=LoggingConfig(dir=str(log_dir)))
-    fake_runner = lambda _spec: subprocess.CompletedProcess([], 0, raw, "")
+    cfg = MyAptConfig(
+        download=DownloadConfig(proxy=proxy_url),
+        logging=LoggingConfig(dir=str(log_dir)),
+    )
+    observed_conf: list[tuple[Path, int, str]] = []
+
+    def _inspect_proxy_runner(spec: Any) -> subprocess.CompletedProcess[str]:
+        assert not any(secret_pass in arg for arg in spec.args)
+        assert not any(secret_pass in val for val in spec.env.values())
+        assert "http_proxy" not in spec.env and "https_proxy" not in spec.env
+        c_idx = spec.args.index("-c")
+        conf_path = Path(spec.args[c_idx + 1])
+        observed_conf.append(
+            (
+                conf_path,
+                conf_path.stat().st_mode & 0o777,
+                conf_path.read_text(encoding="utf-8"),
+            )
+        )
+        return subprocess.CompletedProcess(list(spec.args), 0, raw, "")
+
     outcome = execute_apt(
         AptExecCall(("apt-get", "update"), "redact-test", 10),
         cfg,
-        env=RunnerEnv(runner=fake_runner, log_dir_override=log_dir),
+        env=RunnerEnv(runner=_inspect_proxy_runner, log_dir_override=log_dir),
     )
+    assert len(observed_conf) == 1
+    conf_path, conf_mode, conf_body = observed_conf[0]
+    assert conf_mode == 0o600
+    assert proxy_url in conf_body
+    assert not conf_path.exists(), (
+        "Ephemeral 0600 proxy conf was not deleted in finally"
+    )
+
+    # DIRECT proxy MUST scrub inherited http_proxy/https_proxy env variables
+    scrubbed_env = build_noninteractive_env(
+        {
+            "http_proxy": proxy_url,
+            "https_proxy": proxy_url,
+            "HTTP_PROXY": proxy_url,
+            "HTTPS_PROXY": proxy_url,
+        },
+        config=MyAptConfig(download=DownloadConfig(proxy="DIRECT")),
+    )
+    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+        assert k not in scrubbed_env
+
     log_path = Path(outcome.log_path)
     assert log_path.is_file()
     assert (log_path.stat().st_mode & 0o777) == 0o640
@@ -590,12 +666,21 @@ def c06_apt_native_fallback_auth_and_weak_hash() -> None:
     item_auth = DownloadItem(
         "https://private.example.com/a.deb", "a.deb", 10, "SHA256", "a" * 64
     )
+    global_resolver = _static_resolver(["93.184.216.34"])
     rep1 = fetch_all(
         [item_auth],
         MyAptConfig(),
-        env=DownloadEnv(cache_dir=cache, auth_conf_dir=auth_dir),
+        env=DownloadEnv(
+            cache_dir=cache,
+            auth_conf_file=base / "no-auth.conf",
+            auth_conf_dir=auth_dir,
+            apt_conf_file=base / "no-apt.conf",
+            apt_conf_dir=base / "no-apt.d",
+            resolver=global_resolver,
+        ),
     )
     assert rep1.download_engine == "apt-native"
+    assert rep1.fallback_reason == "apt_auth_conf_host"
 
     item_md5 = DownloadItem(
         "http://mirror.example.com/b.deb", "b.deb", 10, "MD5Sum", "b" * 32
@@ -603,10 +688,60 @@ def c06_apt_native_fallback_auth_and_weak_hash() -> None:
     rep2 = fetch_all(
         [item_md5],
         MyAptConfig(),
-        env=DownloadEnv(cache_dir=cache, auth_conf_dir=base / "no-auth"),
+        env=DownloadEnv(
+            cache_dir=cache,
+            auth_conf_file=base / "no-auth.conf",
+            auth_conf_dir=base / "no-auth",
+            apt_conf_file=base / "no-apt.conf",
+            apt_conf_dir=base / "no-apt.d",
+            resolver=global_resolver,
+        ),
     )
     assert rep2.download_engine == "apt-native"
+    assert rep2.fallback_reason == "missing_strong_checksum"
     assert not list(cache.iterdir())
+
+    # Negative anti-SSRF on apt-native fallback: IMDS literal and DNS-resolved fe80::1 MUST fail exit 4
+    imds_weak = DownloadItem(
+        "http://169.254.169.254/b.deb", "b.deb", 10, "MD5Sum", "b" * 32
+    )
+    try:
+        fetch_all(
+            [imds_weak],
+            MyAptConfig(),
+            env=DownloadEnv(
+                cache_dir=cache,
+                auth_conf_file=base / "no-auth.conf",
+                auth_conf_dir=base / "no-auth",
+                apt_conf_file=base / "no-apt.conf",
+                apt_conf_dir=base / "no-apt.d",
+                resolver=global_resolver,
+            ),
+        )
+    except MyAptError as exc:
+        assert exc.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    else:
+        raise AssertionError("IMDS literal was NOT blocked on apt-native fallback")
+
+    try:
+        fetch_all(
+            [item_md5],
+            MyAptConfig(),
+            env=DownloadEnv(
+                cache_dir=cache,
+                auth_conf_file=base / "no-auth.conf",
+                auth_conf_dir=base / "no-auth",
+                apt_conf_file=base / "no-apt.conf",
+                apt_conf_dir=base / "no-apt.d",
+                resolver=_static_resolver(["fe80::1"]),
+            ),
+        )
+    except MyAptError as exc:
+        assert exc.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    else:
+        raise AssertionError(
+            "DNS-resolved fe80::1 was NOT blocked on apt-native fallback"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -812,6 +947,31 @@ def d04_openpgp_crc24_and_fingerprint_mismatch() -> None:
         else:
             raise AssertionError("OpenPGP fingerprint mismatch was NOT rejected")
         assert not sources.exists() and not keyrings.exists()
+
+    # Round 2 OpenPGP v4 hardening: Tag 5 smuggling, indeterminate length_type==3, ctrl header, duplicate Tag 6
+    body_a = b"\x04\x65\x00\x00\x01\x01" + hashlib.sha256(b"key-a").digest()
+    body_b = b"\x04\x65\x00\x00\x01\x01" + hashlib.sha256(b"key-b").digest()
+    fpr_a = compute_v4_fingerprint_from_body(body_a)
+    pkt_a = bytes([0xC0 | 6, len(body_a)]) + body_a
+    pkt_b = bytes([0xC0 | 6, len(body_b)]) + body_b
+    pkt_tag5 = bytes([0xC0 | 5, len(body_b)]) + body_b
+    pkt_indet = bytes([0x80 | (6 << 2) | 3]) + body_a
+    malicious_armors = (
+        ("Tag 5 secret key smuggling", _armor_openpgp_packets(pkt_a + pkt_tag5)),
+        ("Old-format indeterminate length_type==3", _armor_openpgp_packets(pkt_indet)),
+        (
+            "ASCII control char in armor header",
+            _armor_openpgp_packets(pkt_a, header_line="Comment: bad\x07header"),
+        ),
+        ("Duplicate Tag 6 primary key", _armor_openpgp_packets(pkt_a + pkt_b)),
+    )
+    for label, bad_armor in malicious_armors:
+        try:
+            verify_armored_key_fingerprint(bad_armor, fpr_a)
+        except MyAptError as exc:
+            assert exc.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        else:
+            raise AssertionError(f"Malicious OpenPGP block NOT rejected: {label}")
 
 
 def d05_ppa_remove_prefix_guard() -> None:
@@ -1073,7 +1233,8 @@ class _StaticRepoHandler(http.server.BaseHTTPRequestHandler):
         rel = self.path.lstrip("/")
         if not rel or ".." in rel:
             return None
-        path = (Path(self.server.repo_root) / rel).resolve()
+        repo_root = Path(getattr(self.server, "repo_root", ""))
+        path = (repo_root / rel).resolve()
         return path if path.is_file() else None
 
     def do_HEAD(self) -> None:
@@ -1266,10 +1427,33 @@ def f06_hold_guardrails_readonly_nonroot_hostgrid() -> None:
         env_extra={"MYAPT_READ_ONLY": "1"},
     )
     assert p_ro.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
-    assert json.loads(p_ro.stdout)["ok"] is False
+    ro_doc = json.loads(p_ro.stdout)
+    assert ro_doc["ok"] is False
+    assert ro_doc["data"]["guardrail"] == "read_only"
 
     p_nonroot = _run_cli(["unhold", "curl", "--json"])
     assert p_nonroot.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
+    assert json.loads(p_nonroot.stdout)["data"]["guardrail"] == "root_required"
+
+    # Real non-root CLI HostGrid Day-2 gate check on hold/unhold (checked before root_required)
+    base = SANDBOX / "34-f06-hold-guardrails-readonly-nonroot-hostgrid"
+    agent_json = base / "hostgrid-agent.json"
+    agent_json.write_text('{"enrolled":true}\n', encoding="utf-8")
+    hg_cfg = base / "hostgrid.toml"
+    hg_cfg.write_text(
+        f'[hostgrid]\nrespect_governance = true\nagent_config_path = "{agent_json}"\n',
+        encoding="utf-8",
+    )
+    os.chmod(hg_cfg, 0o644)
+    for hg_cmd in ("hold", "unhold"):
+        p_hg = _run_cli([hg_cmd, "curl", "--config", str(hg_cfg), "--json"])
+        assert p_hg.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
+        assert json.loads(p_hg.stdout)["data"]["guardrail"] == "hostgrid_managed_host"
+    p_override = _run_cli(
+        ["hold", "curl", "--allow-managed-host", "--config", str(hg_cfg), "--json"]
+    )
+    assert p_override.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
+    assert json.loads(p_override.stdout)["data"]["guardrail"] == "root_required"
 
     p_inj = _run_cli(["hold", "--", "-oBad=1", "--json"])
     assert p_inj.returncode == int(ExitCode.USAGE_ERROR)
@@ -1381,18 +1565,36 @@ SCENARIOS: list[tuple[str, Callable[[], None]]] = [
 ]
 
 
-def main() -> int:
-    args = sys.argv[1:]
-    selected = SCENARIOS
+def _validate_manifest(manifest: Path, scenario_name: str) -> None:
+    assert manifest.is_file(), f"Missing manifest: {manifest}"
+    doc = json.loads(manifest.read_text(encoding="utf-8"))
+    assert isinstance(doc, dict), f"Manifest must be JSON object: {manifest}"
+    assert doc.get("schema_version") == "1.0.0", f"Bad schema_version in {manifest}"
+    assert doc.get("scenario") == scenario_name, f"Scenario mismatch in {manifest}"
+    assert doc.get("target") == "myapt", f"Unexpected target in {manifest}"
+    assert doc.get("expected_status") == "PASS", f"Bad expected_status in {manifest}"
+
+
+def _select_scenarios(args: list[str]) -> list[tuple[str, Callable[[], None]]] | None:
+    if not args or args == ["--all"]:
+        return SCENARIOS
     if len(args) == 2 and args[0] == "--scenario":
         selected = [(n, fn) for n, fn in SCENARIOS if n == args[1]]
         if not selected:
             print(f"Unknown scenario: {args[1]}", file=sys.stderr)
-            return 2
+            return None
+        return selected
+    print(f"Invalid arguments: {' '.join(args)}", file=sys.stderr)
+    return None
+
+
+def main() -> int:
+    selected = _select_scenarios(sys.argv[1:])
+    if selected is None:
+        return 2
     passed = 0
     for name, fn in selected:
-        manifest = SANDBOX / name / "expected-findings.json"
-        assert manifest.is_file(), f"Missing manifest: {manifest}"
+        _validate_manifest(SANDBOX / name / "expected-findings.json", name)
         fn()
         passed += 1
         print(f"PASS {name}")

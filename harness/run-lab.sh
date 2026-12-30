@@ -19,7 +19,7 @@ JSON_MODE=0
 TAIL_LINES=40
 CUSTOM_LOG_DIR=""
 
-# shellcheck source=_sandbox-path-guard.sh
+# shellcheck source=harness/_sandbox-path-guard.sh
 source "${SCRIPT_DIR}/_sandbox-path-guard.sh"
 
 UPSTREAM_ABS="$(cd "${UPSTREAM_DIR}" 2>/dev/null && pwd || printf '%s' "${UPSTREAM_DIR}")"
@@ -182,6 +182,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --tail)
       if [ "$#" -lt 2 ]; then
+        echo "ERROR: --tail requires a positive integer value" >&2
         [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "cli" "--tail requires value"
         exit 2
       fi
@@ -190,6 +191,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --log-dir)
       if [ "$#" -lt 2 ]; then
+        echo "ERROR: --log-dir requires a directory path" >&2
         [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "cli" "--log-dir requires value"
         exit 2
       fi
@@ -205,6 +207,21 @@ done
 
 CMD="${POSITIONAL[0]:-help}"
 CMD_ARGS=("${POSITIONAL[@]:1}")
+
+if ! [[ "${TAIL_LINES}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: --tail must be a positive integer (got '${TAIL_LINES}')." >&2
+  [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "cli" "--tail must be a positive integer"
+  exit 2
+fi
+
+case "${CMD}" in
+  help | -h | --help | sandbox | scenario | all | clean) ;;
+  *)
+    echo "ERROR: Unknown command '${CMD}'." >&2
+    [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "cli" "Unknown command '${CMD}'"
+    exit 2
+    ;;
+esac
 
 dispatch() {
   case "${CMD}" in
@@ -266,9 +283,17 @@ fi
 
 TEMP_LOG_DIR=""
 if [ -n "${CUSTOM_LOG_DIR}" ]; then
-  mkdir -p "${CUSTOM_LOG_DIR}"
-  chmod 0700 "${CUSTOM_LOG_DIR}"
-  LOG_DIR="${CUSTOM_LOG_DIR}"
+  VALID_LOG_DIR=""
+  if ! resolve_and_validate_log_dir "${CUSTOM_LOG_DIR}" "${LAB_ROOT}" "${UPSTREAM_ABS}" VALID_LOG_DIR; then
+    [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Invalid --log-dir path"
+    exit 2
+  fi
+  if ! (mkdir -p "${VALID_LOG_DIR}" && chmod 0700 "${VALID_LOG_DIR}"); then
+    echo "ERROR: Unable to initialize --log-dir '${VALID_LOG_DIR}'." >&2
+    [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Unable to initialize --log-dir"
+    exit 2
+  fi
+  LOG_DIR="${VALID_LOG_DIR}"
 elif [ "${CMD}" = "clean" ]; then
   TEMP_LOG_DIR="$(mktemp -d "/tmp/${LAB_NAME}-clean.XXXXXX")"
   chmod 0700 "${TEMP_LOG_DIR}"
@@ -285,6 +310,7 @@ else
 fi
 
 LOG_FILE="${LOG_DIR}/${CMD}-$(date -u +'%Y%m%dT%H%M%SZ')-$$.log"
+(umask 077 && : >"${LOG_FILE}")
 set +e
 (
   set -euo pipefail
@@ -311,8 +337,14 @@ if [ "${RUN_RC}" -eq 0 ]; then
     fi
     if [ -n "${LOG_FILE}" ]; then
       ESC_LOG="$(json_escape "${LOG_FILE}")"
-      printf '{"schema_version":"1.0.0","tool":"%s","ok":true,"status":"PASS","command":"%s","exit_code":0,"duration_seconds":%d,"summary":"%s"%s,"log_path":"%s"}\n' \
-        "${LAB_NAME}" "${ESC_CMD}" "${SECONDS}" "${ESC_SUM}" "${ZF_FIELD}" "${ESC_LOG}"
+      PASS_JSON="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":true,"status":"PASS","command":"%s","exit_code":0,"duration_seconds":%d,"summary":"%s"%s,"log_path":"%s"}' \
+        "${LAB_NAME}" "${ESC_CMD}" "${SECONDS}" "${ESC_SUM}" "${ZF_FIELD}" "${ESC_LOG}")"
+      if [ "$(printf '%s\n' "${PASS_JSON}" | wc -c)" -gt 2048 ]; then
+        ESC_SUM="$(json_escape "$(printf '%s' "${RAW_SUMMARY}" | cut -c1-80)")"
+        PASS_JSON="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":true,"status":"PASS","command":"%s","exit_code":0,"duration_seconds":%d,"summary":"%s"%s}' \
+          "${LAB_NAME}" "${ESC_CMD}" "${SECONDS}" "${ESC_SUM}" "${ZF_FIELD}")"
+      fi
+      printf '%s\n' "${PASS_JSON}"
     else
       printf '{"schema_version":"1.0.0","tool":"%s","ok":true,"status":"PASS","command":"%s","exit_code":0,"duration_seconds":%d,"summary":"%s"%s}\n' \
         "${LAB_NAME}" "${ESC_CMD}" "${SECONDS}" "${ESC_SUM}" "${ZF_FIELD}"
@@ -323,13 +355,26 @@ if [ "${RUN_RC}" -eq 0 ]; then
   exit 0
 fi
 
-RAW_TAIL="$(tail -n "${TAIL_LINES}" "${LOG_FILE}" | strip_ansi | cut -c1-3500)"
+RAW_TAIL="$(tail -n "${TAIL_LINES}" "${LOG_FILE}" | strip_ansi | tail -c 3500)"
 if [ "${JSON_MODE}" -eq 1 ]; then
   ESC_CMD="$(json_escape "${CMD}")"
   ESC_LOG="$(json_escape "${LOG_FILE}")"
   ESC_TAIL="$(json_escape "${RAW_TAIL}")"
-  printf '{"schema_version":"1.0.0","tool":"%s","ok":false,"status":"FAIL","command":"%s","exit_code":%d,"duration_seconds":%d,"summary":"%s failed (exit %d)","log_path":"%s","tail":"%s"}\n' \
-    "${LAB_NAME}" "${ESC_CMD}" "${RUN_RC}" "${SECONDS}" "${ESC_CMD}" "${RUN_RC}" "${ESC_LOG}" "${ESC_TAIL}"
+  FAIL_PREFIX="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":false,"status":"FAIL","command":"%s","exit_code":%d,"duration_seconds":%d,"summary":"%s failed (exit %d)","log_path":"%s","tail":"' \
+    "${LAB_NAME}" "${ESC_CMD}" "${RUN_RC}" "${SECONDS}" "${ESC_CMD}" "${RUN_RC}" "${ESC_LOG}")"
+  FAIL_SUFFIX='"}'
+  MAX_TAIL_BYTES=$((8192 - ${#FAIL_PREFIX} - ${#FAIL_SUFFIX} - 1))
+  if [ "${MAX_TAIL_BYTES}" -lt 0 ]; then
+    MAX_TAIL_BYTES=0
+  fi
+  if [ "$(printf '%s' "${ESC_TAIL}" | wc -c)" -gt "${MAX_TAIL_BYTES}" ]; then
+    ESC_TAIL="$(printf '%s' "${ESC_TAIL}" | tail -c "${MAX_TAIL_BYTES}")"
+    while [[ "${ESC_TAIL}" == \\* ]] && [ -n "${ESC_TAIL}" ]; do
+      ESC_TAIL="${ESC_TAIL#\\}"
+    done
+    ESC_TAIL="${ESC_TAIL#\"}"
+  fi
+  printf '%s%s%s\n' "${FAIL_PREFIX}" "${ESC_TAIL}" "${FAIL_SUFFIX}"
 else
   printf 'FAIL %-16s (exit=%d, duration=%ds, log=%s)\n%s\n' "${CMD}" "${RUN_RC}" "${SECONDS}" "${LOG_FILE}" "${RAW_TAIL}" >&2
 fi

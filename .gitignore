@@ -1,6 +1,31 @@
 .sandbox/
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
+.mypy_cache/
 .ruff_cache/
+.coverage
+.coverage.*
 *.log
+
+# Local secrets hygiene (SEC-01 / SEC-06)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# QA-11X ephemeral & governance artifacts
+.agents/ACTIVE_TASK.md
+.agents/.qa-evidence.json
+.agents/.qa-11x-version
+.agents/.cache/
+.agents/backups/
+.agents/proposals/
+.agents/artifacts/
+.agents/tmp/
+.agents/mcp_config.json
+graphify-out/
+*.11x-backup
+*.11x-incoming
+.agents/**/*.bak
