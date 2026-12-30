@@ -91,13 +91,14 @@ def _run_cli(
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": "/tmp",
         "PYTHONPATH": str(SRC_DIR),
+        "PYTHONDONTWRITEBYTECODE": "1",
         "NO_COLOR": "1",
         "TERM": "dumb",
     }
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
-        [sys.executable, "-m", "myapt", *args],
+        [sys.executable, "-B", "-m", "myapt", *args],
         capture_output=True,
         text=True,
         env=env,
@@ -184,9 +185,28 @@ class _ArtifactHandler(http.server.BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Content-Length", str(len(files[rel])))
-        if getattr(self.server, "support_range", True):
+        default_adv = getattr(self.server, "support_range", True)
+        if getattr(self.server, "advertise_range", default_adv):
             self.send_header("Accept-Ranges", "bytes")
         self.end_headers()
+
+    def _write_partial(self, blob: bytes, rng: str) -> None:
+        start_s, end_s = rng[6:].split("-", 1)
+        start = int(start_s)
+        end = int(end_s) if end_s else len(blob) - 1
+        chunk = blob[start : end + 1]
+        self.send_response(206)
+        self.send_header("Content-Range", f"bytes {start}-{end}/{len(blob)}")
+        self.send_header("Content-Length", str(len(chunk)))
+        self.end_headers()
+        self.wfile.write(chunk)
+
+    def _should_serve_range(self, rng: str | None) -> bool:
+        return bool(
+            rng
+            and getattr(self.server, "support_range", True)
+            and rng.startswith("bytes=")
+        )
 
     def do_GET(self) -> None:
         files: dict[str, bytes] = getattr(self.server, "files", {})
@@ -201,20 +221,9 @@ class _ArtifactHandler(http.server.BaseHTTPRequestHandler):
         rng = self.headers.get("Range")
         if rng:
             stats["range_reqs"] = stats.get("range_reqs", 0) + 1
-        if (
-            rng
-            and getattr(self.server, "support_range", True)
-            and rng.startswith("bytes=")
-        ):
-            start_s, end_s = rng[6:].split("-", 1)
-            start = int(start_s)
-            end = int(end_s) if end_s else len(blob) - 1
-            chunk = blob[start : end + 1]
-            self.send_response(206)
-            self.send_header("Content-Range", f"bytes {start}-{end}/{len(blob)}")
-            self.send_header("Content-Length", str(len(chunk)))
-            self.end_headers()
-            self.wfile.write(chunk)
+        if self._should_serve_range(rng):
+            assert rng is not None
+            self._write_partial(blob, rng)
             return
         self.send_response(200)
         self.send_header("Content-Length", str(len(blob)))
@@ -414,6 +423,20 @@ def b05_rfc1918_mirror_allowed_in_downloader() -> None:
     assert host == "192.168.1.10" and ips == ["192.168.1.10"]
 
 
+def _assert_direct_env_scrubbed(proxy_url: str) -> None:
+    scrubbed_env = build_noninteractive_env(
+        {
+            "http_proxy": proxy_url,
+            "https_proxy": proxy_url,
+            "HTTP_PROXY": proxy_url,
+            "HTTPS_PROXY": proxy_url,
+        },
+        config=MyAptConfig(download=DownloadConfig(proxy="DIRECT")),
+    )
+    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+        assert k not in scrubbed_env
+
+
 def b06_proxy_credential_redaction() -> None:
     base = SANDBOX / "12-b06-proxy-credential-redaction"
     secret_pass = "FAKE_TEST_ONLY_PROXY_PASS_991"
@@ -434,7 +457,8 @@ def b06_proxy_credential_redaction() -> None:
     def _inspect_proxy_runner(spec: Any) -> subprocess.CompletedProcess[str]:
         assert not any(secret_pass in arg for arg in spec.args)
         assert not any(secret_pass in val for val in spec.env.values())
-        assert "http_proxy" not in spec.env and "https_proxy" not in spec.env
+        assert "http_proxy" not in spec.env
+        assert "https_proxy" not in spec.env
         c_idx = spec.args.index("-c")
         conf_path = Path(spec.args[c_idx + 1])
         observed_conf.append(
@@ -458,25 +482,34 @@ def b06_proxy_credential_redaction() -> None:
     assert not conf_path.exists(), (
         "Ephemeral 0600 proxy conf was not deleted in finally"
     )
-
-    # DIRECT proxy MUST scrub inherited http_proxy/https_proxy env variables
-    scrubbed_env = build_noninteractive_env(
-        {
-            "http_proxy": proxy_url,
-            "https_proxy": proxy_url,
-            "HTTP_PROXY": proxy_url,
-            "HTTPS_PROXY": proxy_url,
-        },
-        config=MyAptConfig(download=DownloadConfig(proxy="DIRECT")),
-    )
-    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
-        assert k not in scrubbed_env
+    _assert_direct_env_scrubbed(proxy_url)
 
     log_path = Path(outcome.log_path)
     assert log_path.is_file()
     assert (log_path.stat().st_mode & 0o777) == 0o640
     content = log_path.read_text(encoding="utf-8")
-    assert secret_pass not in content and secret_tok not in content
+    assert secret_pass not in content
+    assert secret_tok not in content
+
+
+def _isolated_download_env(
+    base: Path,
+    cache_dir: Path,
+    *,
+    allow_loopback: bool = True,
+    auth_conf_dir: Path | None = None,
+    apt_conf_dir: Path | None = None,
+    resolver: Callable[[str, int], list[str]] | None = None,
+) -> DownloadEnv:
+    return DownloadEnv(
+        cache_dir=cache_dir,
+        auth_conf_file=base / "no-auth.conf",
+        auth_conf_dir=base / "no-auth.d" if auth_conf_dir is None else auth_conf_dir,
+        apt_conf_file=base / "no-apt.conf",
+        apt_conf_dir=base / "no-apt.d" if apt_conf_dir is None else apt_conf_dir,
+        allow_loopback=allow_loopback,
+        resolver=resolver,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -501,7 +534,7 @@ def c01_parallel_multi_file_download() -> None:
         report = fetch_all(
             items,
             MyAptConfig(),
-            env=DownloadEnv(cache_dir=cache, allow_loopback=True),
+            env=_isolated_download_env(base, cache),
         )
         assert report.download_engine == "stdlib"
         assert report.downloaded_count == 4
@@ -532,7 +565,7 @@ def c02_cache_hit_skip() -> None:
         report = fetch_all(
             [item],
             MyAptConfig(),
-            env=DownloadEnv(cache_dir=cache, allow_loopback=True),
+            env=_isolated_download_env(base, cache),
         )
         assert report.cached_count == 1
         assert report.downloaded_count == 0
@@ -559,18 +592,21 @@ def c03_range_206_and_200_fallback() -> None:
         rep = fetch_all(
             [item],
             MyAptConfig(),
-            env=DownloadEnv(cache_dir=cache_206, allow_loopback=True),
+            env=_isolated_download_env(base, cache_206),
         )
         assert rep.range_used_count == 1
         assert stats_206.get("range_reqs", 0) >= 2
         assert (cache_206 / "big206.deb").read_bytes() == big
 
+    # Advertise Accept-Ranges: bytes on HEAD, then respond 200 OK to Range GET to prove real fallback
     cache_200 = base / "cache_200"
     cache_200.mkdir(parents=True, exist_ok=True)
+    stats_200: dict[str, int] = {}
     with _serve_http(
         _ArtifactHandler,
         files={"big200.deb": big},
-        stats={},
+        stats=stats_200,
+        advertise_range=True,
         support_range=False,
     ) as (url, _srv):
         item = DownloadItem(
@@ -579,9 +615,12 @@ def c03_range_206_and_200_fallback() -> None:
         rep2 = fetch_all(
             [item],
             MyAptConfig(),
-            env=DownloadEnv(cache_dir=cache_200, allow_loopback=True),
+            env=_isolated_download_env(base, cache_200),
         )
         assert rep2.downloaded_count == 1
+        assert rep2.range_used_count == 0
+        assert stats_200.get("range_reqs", 0) == 1
+        assert stats_200.get("gets", 0) == 1
         assert (cache_200 / "big200.deb").read_bytes() == big
 
 
@@ -606,7 +645,7 @@ def c04_same_fs_staging_and_sha256_tamper() -> None:
             fetch_all(
                 [item],
                 MyAptConfig(),
-                env=DownloadEnv(cache_dir=cache, allow_loopback=True),
+                env=_isolated_download_env(base, cache),
             )
         except MyAptError as exc:
             assert exc.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
@@ -641,11 +680,7 @@ def c05_proxy_detection_split_one() -> None:
         rep = fetch_all(
             [item],
             MyAptConfig(),
-            env=DownloadEnv(
-                cache_dir=cache,
-                apt_conf_dir=apt_conf_d,
-                allow_loopback=True,
-            ),
+            env=_isolated_download_env(base, cache, apt_conf_dir=apt_conf_d),
         )
         assert rep.proxy_used is True
         assert rep.range_used_count == 0
@@ -799,26 +834,36 @@ def _fake_dpkg_runner(
     return _run
 
 
+def _isolated_repo_env(
+    base: Path,
+    os_rel: Path,
+    url: str,
+    *,
+    dpkg_ver: str = "1.22.6",
+    has_zstd: bool = True,
+) -> RepoEnv:
+    return RepoEnv(
+        os_release_path=os_rel,
+        sources_list_path=base / "sources.list",
+        sources_dir=base / "sources.list.d",
+        keyrings_dir=base / "keyrings",
+        policy=LOOPBACK_HTTP_POLICY,
+        launchpad_api_base=url,
+        ppa_archive_base=url,
+        keyserver_base=url,
+        runner=_fake_dpkg_runner(dpkg_ver, has_zstd),
+    )
+
+
 def d01_ppa_add_happy_hostgrid_deb822() -> None:
     base = SANDBOX / "19-d01-ppa-add-happy-hostgrid-deb822"
     os_rel = base / "os-release"
     os_rel.write_text("ID=ubuntu\nVERSION_CODENAME=noble\n", encoding="utf-8")
-    sources = base / "sources.list.d"
-    keyrings = base / "keyrings"
     armor, fpr = _make_synthetic_openpgp_key(b"ppa-happy-key")
     with _serve_http(
         _PpaStubHandler, suites={"noble"}, fpr=fpr, armor=armor, probes=[]
     ) as (url, _srv):
-        env = RepoEnv(
-            os_release_path=os_rel,
-            sources_dir=sources,
-            keyrings_dir=keyrings,
-            policy=LOOPBACK_HTTP_POLICY,
-            launchpad_api_base=url,
-            ppa_archive_base=url,
-            keyserver_base=url,
-            runner=_fake_dpkg_runner("1.22.6", True),
-        )
+        env = _isolated_repo_env(base, os_rel, url)
         res = add_ppa(PpaAddRequest(slug="sinfallas/stuff"), MyAptConfig(), env=env)
         assert res["fingerprint"] == fpr
         src_path = Path(res["sources_file"])
@@ -830,27 +875,12 @@ def d01_ppa_add_happy_hostgrid_deb822() -> None:
         assert "Trusted:" not in deb822
 
 
-def d02_debian_suite_probe_and_zstd_block() -> None:
-    base = SANDBOX / "20-d02-debian-suite-probe-and-zstd-block"
-    os_rel = base / "os-release"
-    os_rel.write_text("ID=debian\nVERSION_CODENAME=bookworm\n", encoding="utf-8")
-    sources = base / "sources.list.d"
-    keyrings = base / "keyrings"
-    armor, fpr = _make_synthetic_openpgp_key(b"debian-zstd-key")
+def _assert_debian_zstd_blocked(base: Path, os_rel: Path, fpr: str, armor: str) -> None:
     probes: list[str] = []
     with _serve_http(
         _PpaStubHandler, suites={"noble"}, fpr=fpr, armor=armor, probes=probes
     ) as (url, _srv):
-        env = RepoEnv(
-            os_release_path=os_rel,
-            sources_dir=sources,
-            keyrings_dir=keyrings,
-            policy=LOOPBACK_HTTP_POLICY,
-            launchpad_api_base=url,
-            ppa_archive_base=url,
-            keyserver_base=url,
-            runner=_fake_dpkg_runner("1.20.9", False),
-        )
+        env = _isolated_repo_env(base, os_rel, url, dpkg_ver="1.20.9", has_zstd=False)
         try:
             add_ppa(PpaAddRequest(slug="sinfallas/stuff"), MyAptConfig(), env=env)
         except MyAptError as exc:
@@ -863,21 +893,21 @@ def d02_debian_suite_probe_and_zstd_block() -> None:
             "jammy",
             "noble",
         ]
-        assert not sources.exists() and not keyrings.exists()
+        assert not (base / "sources.list.d").exists()
+        assert not (base / "keyrings").exists()
+
+
+def d02_debian_suite_probe_and_zstd_block() -> None:
+    base = SANDBOX / "20-d02-debian-suite-probe-and-zstd-block"
+    os_rel = base / "os-release"
+    os_rel.write_text("ID=debian\nVERSION_CODENAME=bookworm\n", encoding="utf-8")
+    armor, fpr = _make_synthetic_openpgp_key(b"debian-zstd-key")
+    _assert_debian_zstd_blocked(base, os_rel, fpr, armor)
 
     with _serve_http(
         _PpaStubHandler, suites={"focal"}, fpr=fpr, armor=armor, probes=[]
     ) as (url, _srv):
-        env2 = RepoEnv(
-            os_release_path=os_rel,
-            sources_dir=sources,
-            keyrings_dir=keyrings,
-            policy=LOOPBACK_HTTP_POLICY,
-            launchpad_api_base=url,
-            ppa_archive_base=url,
-            keyserver_base=url,
-            runner=_fake_dpkg_runner("1.20.9", False),
-        )
+        env2 = _isolated_repo_env(base, os_rel, url, dpkg_ver="1.20.9", has_zstd=False)
         res = add_ppa(PpaAddRequest(slug="sinfallas/stuff"), MyAptConfig(), env=env2)
         assert res["suite"] == "focal"
 
@@ -886,69 +916,22 @@ def d03_ppa_suite_404_zero_writes() -> None:
     base = SANDBOX / "21-d03-ppa-suite-404-zero-writes"
     os_rel = base / "os-release"
     os_rel.write_text("ID=debian\nVERSION_CODENAME=bookworm\n", encoding="utf-8")
-    sources = base / "sources.list.d"
-    keyrings = base / "keyrings"
     armor, fpr = _make_synthetic_openpgp_key(b"suite-404")
     with _serve_http(
         _PpaStubHandler, suites=set(), fpr=fpr, armor=armor, probes=[]
     ) as (url, _srv):
-        env = RepoEnv(
-            os_release_path=os_rel,
-            sources_dir=sources,
-            keyrings_dir=keyrings,
-            policy=LOOPBACK_HTTP_POLICY,
-            launchpad_api_base=url,
-            ppa_archive_base=url,
-            keyserver_base=url,
-            runner=_fake_dpkg_runner("1.22.6", True),
-        )
+        env = _isolated_repo_env(base, os_rel, url)
         try:
             add_ppa(PpaAddRequest(slug="sinfallas/empty"), MyAptConfig(), env=env)
         except MyAptError as exc:
             assert exc.exit_code == ExitCode.USAGE_ERROR
         else:
             raise AssertionError("404 suite probe was NOT rejected")
-        assert not sources.exists() and not keyrings.exists()
+        assert not (base / "sources.list.d").exists()
+        assert not (base / "keyrings").exists()
 
 
-def d04_openpgp_crc24_and_fingerprint_mismatch() -> None:
-    base = SANDBOX / "22-d04-openpgp-crc24-and-fingerprint-mismatch"
-    bad_crc_armor, real_fpr = _make_synthetic_openpgp_key(b"crc-bad", corrupt_crc=True)
-    try:
-        verify_armored_key_fingerprint(bad_crc_armor, real_fpr)
-    except MyAptError as exc:
-        assert exc.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
-    else:
-        raise AssertionError("Corrupted CRC-24 was NOT rejected")
-
-    good_armor, _actual = _make_synthetic_openpgp_key(b"wrong-fpr")
-    wrong_fpr = "F" * 40
-    os_rel = base / "os-release"
-    os_rel.write_text("ID=ubuntu\nVERSION_CODENAME=noble\n", encoding="utf-8")
-    sources = base / "sources.list.d"
-    keyrings = base / "keyrings"
-    with _serve_http(
-        _PpaStubHandler, suites={"noble"}, fpr=wrong_fpr, armor=good_armor, probes=[]
-    ) as (url, _srv):
-        env = RepoEnv(
-            os_release_path=os_rel,
-            sources_dir=sources,
-            keyrings_dir=keyrings,
-            policy=LOOPBACK_HTTP_POLICY,
-            launchpad_api_base=url,
-            ppa_archive_base=url,
-            keyserver_base=url,
-            runner=_fake_dpkg_runner("1.22.6", True),
-        )
-        try:
-            add_ppa(PpaAddRequest(slug="sinfallas/tampered"), MyAptConfig(), env=env)
-        except MyAptError as exc:
-            assert exc.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
-        else:
-            raise AssertionError("OpenPGP fingerprint mismatch was NOT rejected")
-        assert not sources.exists() and not keyrings.exists()
-
-    # Round 2 OpenPGP v4 hardening: Tag 5 smuggling, indeterminate length_type==3, ctrl header, duplicate Tag 6
+def _assert_malicious_openpgp_blocks_rejected() -> None:
     body_a = b"\x04\x65\x00\x00\x01\x01" + hashlib.sha256(b"key-a").digest()
     body_b = b"\x04\x65\x00\x00\x01\x01" + hashlib.sha256(b"key-b").digest()
     fpr_a = compute_v4_fingerprint_from_body(body_a)
@@ -972,6 +955,36 @@ def d04_openpgp_crc24_and_fingerprint_mismatch() -> None:
             assert exc.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
         else:
             raise AssertionError(f"Malicious OpenPGP block NOT rejected: {label}")
+
+
+def d04_openpgp_crc24_and_fingerprint_mismatch() -> None:
+    base = SANDBOX / "22-d04-openpgp-crc24-and-fingerprint-mismatch"
+    bad_crc_armor, real_fpr = _make_synthetic_openpgp_key(b"crc-bad", corrupt_crc=True)
+    try:
+        verify_armored_key_fingerprint(bad_crc_armor, real_fpr)
+    except MyAptError as exc:
+        assert exc.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+    else:
+        raise AssertionError("Corrupted CRC-24 was NOT rejected")
+
+    good_armor, _actual = _make_synthetic_openpgp_key(b"wrong-fpr")
+    wrong_fpr = "F" * 40
+    os_rel = base / "os-release"
+    os_rel.write_text("ID=ubuntu\nVERSION_CODENAME=noble\n", encoding="utf-8")
+    with _serve_http(
+        _PpaStubHandler, suites={"noble"}, fpr=wrong_fpr, armor=good_armor, probes=[]
+    ) as (url, _srv):
+        env = _isolated_repo_env(base, os_rel, url)
+        try:
+            add_ppa(PpaAddRequest(slug="sinfallas/tampered"), MyAptConfig(), env=env)
+        except MyAptError as exc:
+            assert exc.exit_code == ExitCode.NETWORK_INTEGRITY_ERROR
+        else:
+            raise AssertionError("OpenPGP fingerprint mismatch was NOT rejected")
+        assert not (base / "sources.list.d").exists()
+        assert not (base / "keyrings").exists()
+
+    _assert_malicious_openpgp_blocks_rejected()
 
 
 def d05_ppa_remove_prefix_guard() -> None:
@@ -1076,6 +1089,16 @@ def e05_hostgrid_day2_gate() -> None:
             assert "propose_patch_plan" in " ".join(exc.hints)
         else:
             raise AssertionError(f"HostGrid did NOT block {blocked_cmd}")
+        enforce_pre_mutation_guards(
+            cfg,
+            SafetyContext(
+                command=blocked_cmd,
+                assume_yes=True,
+                allow_managed_host=True,
+                euid=0,
+            ),
+            env={},
+        )
 
     # install and read-only commands remain allowed on HostGrid-enrolled hosts
     enforce_pre_mutation_guards(
@@ -1139,6 +1162,21 @@ def _build_local_offline_repo(
         encoding="utf-8",
     )
     return repo_dir, deb_path
+
+
+def _no_which(_cmd: str) -> str | None:
+    return None
+
+
+def _inject_isolated_args(
+    args: tuple[str, ...],
+    ops_env: OpsEnv,
+) -> list[str]:
+    if args and args[0] in ("apt-get", "apt-cache"):
+        return [args[0], *ops_env.extra_apt_args, *args[1:]]
+    if args and args[0] == "dpkg-query":
+        return [args[0], *ops_env.extra_dpkg_args, *args[1:]]
+    return list(args)
 
 
 def _isolated_apt_env(work_dir: Path, repo_url: str) -> tuple[OpsEnv, Path, Path, Path]:
@@ -1207,7 +1245,7 @@ def _isolated_apt_env(work_dir: Path, repo_url: str) -> tuple[OpsEnv, Path, Path
     )
     ops_env = OpsEnv(
         runner_env=RunnerEnv(
-            which=lambda _cmd: None,
+            which=_no_which,
             reboot_required_path=root / "no-reboot-required",
             log_dir_override=root / "logs",
         ),
@@ -1233,9 +1271,9 @@ class _StaticRepoHandler(http.server.BaseHTTPRequestHandler):
         rel = self.path.lstrip("/")
         if not rel or ".." in rel:
             return None
-        repo_root = Path(getattr(self.server, "repo_root", ""))
+        repo_root = Path(getattr(self.server, "repo_root", "")).resolve()
         path = (repo_root / rel).resolve()
-        return path if path.is_file() else None
+        return path if path.is_relative_to(repo_root) and path.is_file() else None
 
     def do_HEAD(self) -> None:
         target = self._target()
@@ -1264,8 +1302,7 @@ def f01_plan_readonly_zero_writes() -> None:
     base = SANDBOX / "29-f01-plan-readonly-zero-writes"
     repo_dir, _deb = _build_local_offline_repo(base, "lab-planpkg")
     with _serve_http(_StaticRepoHandler, repo_root=repo_dir) as (url, _srv):
-        ops_env, rootfs, status_file, _cache = _isolated_apt_env(base, url)
-        # Seed lists once so simulate_plan can resolve lab-planpkg
+        ops_env, rootfs, status_file, cache_dir = _isolated_apt_env(base, url)
         subprocess.run(
             ["apt-get", *ops_env.extra_apt_args, "update"],
             capture_output=True,
@@ -1273,20 +1310,36 @@ def f01_plan_readonly_zero_writes() -> None:
             check=True,
         )
         before_status = status_file.read_bytes()
-        proc = subprocess.run(
-            ["apt-get", *ops_env.extra_apt_args, "-s", "install", "lab-planpkg"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        recorded_cmds: list[tuple[str, ...]] = []
+
+        def _readonly_plan_runner(spec: Any) -> subprocess.CompletedProcess[str]:
+            recorded_cmds.append(tuple(spec.args))
+            assert (
+                "-s" in spec.args
+                or "--print-uris" in spec.args
+                or spec.args[0] in ("apt-cache", "dpkg-query")
+            ), f"Non-read-only command in plan: {spec.args}"
+            cmd = _inject_isolated_args(tuple(spec.args), ops_env)
+            return subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                env=dict(spec.env),
+                timeout=spec.timeout_sec,
+                check=False,
+            )
+
         plan = simulate_plan(
             PlanRequest("install", ("lab-planpkg",)),
             MyAptConfig(),
-            runner=lambda _s: proc,
+            runner=_readonly_plan_runner,
         )
-        assert "lab-planpkg" in plan.to_install
+        assert plan.to_install == ("lab-planpkg",)
+        assert plan.download_bytes > 0
+        assert any("-s" in cmd for cmd in recorded_cmds)
         assert status_file.read_bytes() == before_status
         assert not (rootfs / "usr" / "share" / "myapt-lab" / "lab-planpkg.txt").exists()
+        assert list(cache_dir.glob("*.deb")) == []
 
 
 def f02_real_offline_install_update_clean() -> None:
@@ -1324,8 +1377,11 @@ def f03_postinst_failure_fail_verbose() -> None:
         " installed broken-svc package post-installation script subprocess returned error exit status 1\n"
         "E: Sub-process /usr/bin/dpkg returned an error code (1)\n"
     )
-    fake = lambda _s: subprocess.CompletedProcess([], 100, "", stderr)
-    env = RunnerEnv(runner=fake, log_dir_override=log_dir)
+
+    def _failing_postinst_runner(_spec: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 100, "", stderr)
+
+    env = RunnerEnv(runner=_failing_postinst_runner, log_dir_override=log_dir)
     outcome = execute_apt(
         AptExecCall(("apt-get", "install"), "install", 30), cfg, env=env
     )
@@ -1578,14 +1634,15 @@ def _validate_manifest(manifest: Path, scenario_name: str) -> None:
 def _select_scenarios(args: list[str]) -> list[tuple[str, Callable[[], None]]] | None:
     if not args or args == ["--all"]:
         return SCENARIOS
-    if len(args) == 2 and args[0] == "--scenario":
-        selected = [(n, fn) for n, fn in SCENARIOS if n == args[1]]
-        if not selected:
-            print(f"Unknown scenario: {args[1]}", file=sys.stderr)
-            return None
-        return selected
-    print(f"Invalid arguments: {' '.join(args)}", file=sys.stderr)
-    return None
+    if len(args) != 2 or args[0] != "--scenario":
+        print(f"Invalid arguments: {' '.join(args)}", file=sys.stderr)
+        return None
+    by_name = dict(SCENARIOS)
+    fn = by_name.get(args[1])
+    if fn is None:
+        print(f"Unknown scenario: {args[1]}", file=sys.stderr)
+        return None
+    return [(args[1], fn)]
 
 
 def main() -> int:

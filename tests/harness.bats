@@ -64,14 +64,51 @@ teardown() {
   [[ "${output}" == *"--tail"* ]]
 }
 
-@test "unsafe --log-dir targets (repo root, upstream, /tmp, relative, symlink) reject with exit 2" {
+@test "unsafe --log-dir targets (repo root, upstream, sandbox, /tmp, relative, symlink) reject with exit 2" {
   ln -s "${TEST_LOGS}" "${TEST_TMP}/sym-logs"
-  for bad_dir in "${TEST_LAB}/in-repo" "${TEST_UPSTREAM}/in-up" "/tmp" "relative/dir" "${TEST_TMP}/sym-logs"; do
+  for bad_dir in "${TEST_LAB}/in-repo" "${TEST_UPSTREAM}/in-up" "${TEST_SANDBOX}/inside-sb" "/tmp" "relative/dir" "${TEST_TMP}/sym-logs"; do
     run env LAB_UPSTREAM_DIR="${TEST_UPSTREAM}" SANDBOX_DIR="${TEST_SANDBOX}" \
       "${TEST_LAB}/harness/run-lab.sh" --json --log-dir "${bad_dir}" all
     [ "${status}" -eq 2 ]
     [[ "${output}" == *'"exit_code":2'* ]]
   done
+}
+
+@test "Rule Zero rejects root UID 0, sandbox --dest injection, and post-failure upstream mutation" {
+  local fake_bin="${TEST_TMP}/fake-bin-m"
+  mkdir -p "${fake_bin}"
+
+  # 1. Root UID 0 rejected with exit 2
+  cat <<'EOF' >"${fake_bin}/id"
+#!/usr/bin/env bash
+printf '0\n'
+EOF
+  chmod 0755 "${fake_bin}/id"
+  run env PATH="${fake_bin}:${PATH}" LAB_UPSTREAM_DIR="${TEST_UPSTREAM}" \
+    SANDBOX_DIR="${TEST_SANDBOX}" "${TEST_LAB}/harness/run-lab.sh" --json all
+  [ "${status}" -eq 2 ]
+  [[ "${output}" == *'UID 0'* ]]
+  rm -f "${fake_bin}/id"
+
+  # 2. sandbox subcommand rejects --dest override with exit 2
+  run env LAB_UPSTREAM_DIR="${TEST_UPSTREAM}" SANDBOX_DIR="${TEST_SANDBOX}" \
+    "${TEST_LAB}/harness/run-lab.sh" --json sandbox --dest /tmp/hijack-sb
+  [ "${status}" -eq 2 ]
+  [[ "${output}" == *'"exit_code":2'* ]]
+
+  # 3. Post-failure Zero-Footprint SHA-256 still triggers when docker exits 1 after mutating upstream
+  cat <<EOF >"${fake_bin}/docker"
+#!/usr/bin/env bash
+printf 'tampered-on-fail\n' >> "${TEST_UPSTREAM}/src/mod.py"
+exit 1
+EOF
+  chmod 0755 "${fake_bin}/docker"
+  run env PATH="${fake_bin}:${PATH}" LAB_UPSTREAM_DIR="${TEST_UPSTREAM}" \
+    SANDBOX_DIR="${TEST_SANDBOX}" "${TEST_LAB}/harness/run-lab.sh" --json all
+  [ "${status}" -eq 1 ]
+  [[ "${output}" == *'ZERO-FOOTPRINT'* ]]
+  # Default host log path MUST live outside SANDBOX_DIR
+  [[ "${output}" != *"\"log_path\":\"${TEST_SANDBOX}"* ]]
 }
 
 @test "SEC-01 blocks world-readable .env (0644) in upstream repo" {

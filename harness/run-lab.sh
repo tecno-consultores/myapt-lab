@@ -73,14 +73,19 @@ emit_error_json() {
 
 compute_upstream_sha256() {
   (
+    export LC_ALL=C
     cd "${UPSTREAM_ABS}"
-    LC_ALL=C find . -path './.git' -prune -o -type f -print0 |
+    find . -path './.git' -prune -o -type f -print0 |
       sort -z |
       xargs -0 -r sha256sum
   ) | sha256sum | awk '{print $1}'
 }
 
 assert_rule_zero() {
+  if [ "${DOCKER_UID}" -eq 0 ]; then
+    echo "ERROR: Rule Zero forbids executing lab container as root (UID 0)." >&2
+    return 2
+  fi
   if [ "${QA_MAX_CONCURRENT_CONTAINERS}" != "1" ]; then
     echo "ERROR: Rule Zero requires QA_MAX_CONCURRENT_CONTAINERS=1 (got '${QA_MAX_CONCURRENT_CONTAINERS}')." >&2
     return 2
@@ -135,6 +140,7 @@ run_verifier() {
     env_masks+=(-v "/dev/null:/upstream/$(basename "${envf}"):ro")
   done
 
+  local docker_rc=0
   docker run --rm --restart=no --init --network none \
     --read-only \
     --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m \
@@ -158,12 +164,15 @@ run_verifier() {
     ${env_masks[@]+"${env_masks[@]}"} \
     -w /lab \
     "${QA_PYTHON_IMAGE}" \
-    python3 /lab/harness/verify-lab.py "$@"
+    python3 -B /lab/harness/verify-lab.py "$@" || docker_rc=$?
 
   after_sha="$(compute_upstream_sha256)"
   if [ "${before_sha}" != "${after_sha}" ]; then
     echo "ERROR [ZERO-FOOTPRINT]: Upstream SHA-256 mutated (${before_sha} != ${after_sha})." >&2
     return 1
+  fi
+  if [ "${docker_rc}" -ne 0 ]; then
+    return "${docker_rc}"
   fi
   echo "ZERO_FOOTPRINT_SHA256=${after_sha}"
 }
@@ -229,8 +238,16 @@ dispatch() {
       usage
       ;;
     sandbox)
-      resolve_sandbox
-      "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}" ${CMD_ARGS[@]+"${CMD_ARGS[@]}"}
+      if [ "${#CMD_ARGS[@]}" -eq 0 ]; then
+        resolve_sandbox
+        "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}"
+      elif [ "${#CMD_ARGS[@]}" -eq 2 ] && [ "${CMD_ARGS[0]}" = "--scenario" ] && [ -n "${CMD_ARGS[1]}" ]; then
+        resolve_sandbox
+        "${SCRIPT_DIR}/spawn-sandbox.sh" --dest "${SANDBOX_ABS}" --scenario "${CMD_ARGS[1]}"
+      else
+        echo "ERROR: sandbox accepts only optional '--scenario <name>'." >&2
+        return 2
+      fi
       ;;
     scenario)
       if [ "${#CMD_ARGS[@]}" -ne 1 ]; then
@@ -282,9 +299,11 @@ if [ "${QUIET_MODE}" -eq 0 ]; then
 fi
 
 TEMP_LOG_DIR=""
+DEFAULT_HOST_LOGS="/tmp/${LAB_NAME}-logs-${DOCKER_UID}"
 if [ -n "${CUSTOM_LOG_DIR}" ]; then
+  resolve_sandbox >/dev/null 2>&1 || true
   VALID_LOG_DIR=""
-  if ! resolve_and_validate_log_dir "${CUSTOM_LOG_DIR}" "${LAB_ROOT}" "${UPSTREAM_ABS}" VALID_LOG_DIR; then
+  if ! resolve_and_validate_log_dir "${CUSTOM_LOG_DIR}" "${LAB_ROOT}" "${UPSTREAM_ABS}" VALID_LOG_DIR "${SANDBOX_ABS}"; then
     [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Invalid --log-dir path"
     exit 2
   fi
@@ -304,9 +323,14 @@ else
     [ "${JSON_MODE}" -eq 1 ] && emit_error_json "${rc}" "${CMD}" "Invalid sandbox path"
     exit "${rc}"
   }
-  mkdir -p "${SANDBOX_ABS}/.logs"
-  chmod 0700 "${SANDBOX_ABS}/.logs"
-  LOG_DIR="${SANDBOX_ABS}/.logs"
+  if [ -L "${DEFAULT_HOST_LOGS}" ] || { [ -e "${DEFAULT_HOST_LOGS}" ] && { [ ! -d "${DEFAULT_HOST_LOGS}" ] || [ ! -O "${DEFAULT_HOST_LOGS}" ]; }; }; then
+    echo "ERROR: Refusing unsafe host log directory '${DEFAULT_HOST_LOGS}'." >&2
+    [ "${JSON_MODE}" -eq 1 ] && emit_error_json 2 "${CMD}" "Unsafe default host log directory"
+    exit 2
+  fi
+  mkdir -p "${DEFAULT_HOST_LOGS}"
+  chmod 0700 "${DEFAULT_HOST_LOGS}"
+  LOG_DIR="${DEFAULT_HOST_LOGS}"
 fi
 
 LOG_FILE="${LOG_DIR}/${CMD}-$(date -u +'%Y%m%dT%H%M%SZ')-$$.log"

@@ -107,12 +107,13 @@ resolve_and_validate_sandbox_dest() {
   printf -v "${out_var}" '%s' "${resolved}"
 }
 
-# Usage: resolve_and_validate_log_dir <raw_path> <lab_root> <upstream_abs> <out_var>
+# Usage: resolve_and_validate_log_dir <raw_path> <lab_root> <upstream_abs> <out_var> [sandbox_abs]
 resolve_and_validate_log_dir() {
   local raw="$1"
   local lab_root="$2"
   local upstream_abs="$3"
   local out_var="$4"
+  local sandbox_abs="${5:-}"
 
   if [ -z "${raw}" ] || [[ "${raw}" == *$'\n'* ]] || [[ "${raw}" == *$'\r'* ]] || [[ "${raw}" != /* ]] || [[ "${raw}" == *".."* ]] || [[ "${raw}" == *"/./"* ]] || [[ "${raw}" == *"/." ]]; then
     echo "ERROR: Refusing unsafe --log-dir: '${raw}'" >&2
@@ -127,10 +128,13 @@ resolve_and_validate_log_dir() {
     norm="${norm%/}"
   done
 
-  local canon_tmp canon_lab canon_up
+  local canon_tmp canon_lab canon_up canon_sb=""
   canon_tmp="$(cd -P /tmp && pwd)"
   canon_lab="$(cd -P "${lab_root}" && pwd)"
   canon_up="$(cd -P "${upstream_abs}" 2>/dev/null && pwd || printf '%s' "${upstream_abs}")"
+  if [ -n "${sandbox_abs}" ]; then
+    canon_sb="$(cd -P "${sandbox_abs}" 2>/dev/null && pwd || printf '%s' "${sandbox_abs}")"
+  fi
 
   if [ -z "${norm}" ] || [ "${norm}" = "/" ] || [ "${norm}" = "/tmp" ] || [ "${norm}" = "${canon_tmp}" ] || [ "${norm}" = "${HOME:-}" ] || [ "${norm}" = "${lab_root}" ] || [ "${norm}" = "${canon_lab}" ] || [ "${norm}" = "${upstream_abs}" ] || [ "${norm}" = "${canon_up}" ]; then
     echo "ERROR: Refusing unsafe --log-dir: '${raw}'" >&2
@@ -139,6 +143,11 @@ resolve_and_validate_log_dir() {
 
   if [[ "${norm}" == "${lab_root}/"* ]] || [[ "${norm}" == "${canon_lab}/"* ]] || [[ "${norm}" == "${upstream_abs}/"* ]] || [[ "${norm}" == "${canon_up}/"* ]]; then
     echo "ERROR: --log-dir must live outside repo and upstream roots: '${norm}'" >&2
+    return 2
+  fi
+
+  if [ -n "${sandbox_abs}" ] && { [ "${norm}" = "${sandbox_abs}" ] || [[ "${norm}" == "${sandbox_abs}/"* ]] || [ "${norm}" = "${canon_sb}" ] || [[ "${norm}" == "${canon_sb}/"* ]]; }; then
+    echo "ERROR: --log-dir must live outside container-writable sandbox: '${norm}'" >&2
     return 2
   fi
 

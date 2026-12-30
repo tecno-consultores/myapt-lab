@@ -3,7 +3,7 @@
   "metadata": [
     {
       "qa-11x": {
-        "standard": "QA-11X v3.24",
+        "standard": "QA-11X v3.30",
         "version": "0.2.0",
         "project": "myapt-lab",
         "tier": "enterprise",
@@ -19,10 +19,16 @@
       "unique-id": "lab-orchestrator",
       "node-type": "actor",
       "name": "Host Bash Rule-Zero Orchestrator",
-      "description": "Serialized single-container host runner enforcing QA_MAX_CONCURRENT_CONTAINERS=1, Zero-Footprint SHA-256, and Dual-UX JSON output.",
+      "description": "Serialized single-container host runner enforcing UID!=0, pinned @sha256: image, QA_MAX_CONCURRENT_CONTAINERS=1, SEC-01 .env* mode checks, pre/post Zero-Footprint SHA-256 (incl. on failure), host-isolated 0600 logs outside /sandbox:rw, and bounded Dual-UX JSON output (<=2KB PASS, <=8KB FAIL).",
       "interfaces": [
         {
           "unique-id": "cli-runner"
+        },
+        {
+          "unique-id": "host-sha-checker"
+        },
+        {
+          "unique-id": "sandbox-provisioner"
         }
       ]
     },
@@ -30,7 +36,7 @@
       "unique-id": "ephemeral-verifier",
       "node-type": "service",
       "name": "Ephemeral Non-Root Python Verifier",
-      "description": "Read-only non-root offline Python container running harness/verify-lab.py with local HTTP stubs and isolated APT/dpkg repositories.",
+      "description": "Read-only non-root offline Python container running python3 -B /lab/harness/verify-lab.py (/lab:ro) with local HTTP stubs, isolated APT/dpkg repositories, and manifest schema validation.",
       "interfaces": [
         {
           "unique-id": "verifier-exec"
@@ -47,7 +53,7 @@
       "unique-id": "upstream-myapt",
       "node-type": "system",
       "name": "Sibling myapt Repository (:ro)",
-      "description": "Immutable read-only mount of ../myapt with .env* masked via /dev/null and verified via pre/post SHA-256.",
+      "description": "Immutable read-only mount of ../myapt (/upstream:ro) with top-level non-template .env* files verified at 0600/0400 and bind-masked via /dev/null, checked via pre/post LC_ALL=C SHA-256.",
       "interfaces": [
         {
           "unique-id": "posix-ro"
@@ -57,8 +63,8 @@
     {
       "unique-id": "disposable-sandbox",
       "node-type": "database",
-      "name": "Disposable /tmp/myapt-lab-sandbox",
-      "description": "Ephemeral per-scenario local .deb repos, staging dirs, and 0600 logs purged by clean-sandbox.sh.",
+      "name": "Disposable /tmp/myapt-lab-sandbox (/sandbox:rw)",
+      "description": "Ephemeral per-scenario local .deb repos, staging dirs, and 0640 scenario logs written inside /sandbox:rw (strictly separate from host 0600 runner logs outside /sandbox) and purged by clean-sandbox.sh.",
       "interfaces": [
         {
           "unique-id": "posix-tmp"
@@ -69,7 +75,7 @@
   "relationships": [
     {
       "unique-id": "rel-orch-verifier",
-      "description": "Orchestrator launches single pinned Python verifier container with --network none --read-only --cap-drop=ALL.",
+      "description": "Orchestrator launches single @sha256:-pinned non-root verifier container with --rm --restart=no --init --network none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true and bounded CPU/RAM/PIDs/tmpfs.",
       "relationship-type": {
         "connects": {
           "source": {
@@ -88,8 +94,48 @@
       }
     },
     {
+      "unique-id": "rel-orch-upstream",
+      "description": "Orchestrator validates top-level .env* permissions (SEC-01) and computes locale-independent pre/post SHA-256 tree digests (including after verifier failure).",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "lab-orchestrator",
+            "interfaces": [
+              "host-sha-checker"
+            ]
+          },
+          "destination": {
+            "node": "upstream-myapt",
+            "interfaces": [
+              "posix-ro"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "unique-id": "rel-orch-sandbox",
+      "description": "Orchestrator validates sandbox path containment/anti-symlink rules (_sandbox-path-guard.sh), spawns scenario copies, and purges disposable sandbox cleanly.",
+      "relationship-type": {
+        "connects": {
+          "source": {
+            "node": "lab-orchestrator",
+            "interfaces": [
+              "sandbox-provisioner"
+            ]
+          },
+          "destination": {
+            "node": "disposable-sandbox",
+            "interfaces": [
+              "posix-tmp"
+            ]
+          }
+        }
+      }
+    },
+    {
       "unique-id": "rel-verifier-upstream",
-      "description": "Verifier invokes and imports myapt directly from :ro upstream mount.",
+      "description": "Verifier invokes and imports myapt directly from /upstream:ro with -B and PYTHONDONTWRITEBYTECODE=1.",
       "relationship-type": {
         "connects": {
           "source": {
@@ -109,7 +155,7 @@
     },
     {
       "unique-id": "rel-verifier-sandbox",
-      "description": "Verifier writes disposable APT repos, staging artifacts, and logs strictly under /tmp sandbox.",
+      "description": "Verifier writes disposable APT repos, staging artifacts, and 0640 scenario logs strictly under /sandbox:rw (LAB_SANDBOX_DIR=/sandbox).",
       "relationship-type": {
         "connects": {
           "source": {
@@ -130,7 +176,7 @@
   ],
   "controls": {
     "rule-zero-isolation": {
-      "description": "Non-root, read-only rootfs, cap_drop ALL, network none, 0 docker.sock, QA_MAX_CONCURRENT_CONTAINERS=1.",
+      "description": "Non-root (UID!=0), @sha256: pinned digest, --init, read-only rootfs, cap_drop ALL, no-new-privileges, bounded CPU/RAM/PIDs/tmpfs, network none, 0 docker.sock, QA_MAX_CONCURRENT_CONTAINERS=1.",
       "nodes": [
         "lab-orchestrator",
         "ephemeral-verifier",
@@ -146,19 +192,20 @@
           "config": {
             "control-id": "myapt-lab:rule-zero-isolation",
             "name": "Rule Zero Non-Root Ephemeral Execution",
-            "description": "Serialized single non-root read-only offline container execution with cap_drop ALL and zero docker.sock mount."
+            "description": "Serialized single non-root pinned read-only offline container execution with cap_drop ALL, no-new-privileges, resource limits, and zero docker.sock mount."
           }
         }
       ]
     },
     "zero-footprint-ro": {
-      "description": "Upstream repo mounted :ro with SHA-256 tree verification before/after and .env* /dev/null masking.",
+      "description": "Upstream repo mounted /upstream:ro with locale-independent pre/post SHA-256 verification (including on verifier failure), -B/PYTHONDONTWRITEBYTECODE=1, and top-level .env* /dev/null masking.",
       "nodes": [
         "lab-orchestrator",
         "ephemeral-verifier",
         "upstream-myapt"
       ],
       "relationships": [
+        "rel-orch-upstream",
         "rel-verifier-upstream"
       ],
       "requirements": [
@@ -167,7 +214,29 @@
           "config": {
             "control-id": "myapt-lab:zero-footprint-ro",
             "name": "Zero-Footprint Read-Only Upstream Verification",
-            "description": "Verify identical pre/post SHA-256 tree digest of ../myapt mounted :ro with .env* files masked via /dev/null."
+            "description": "Verify identical pre/post SHA-256 tree digest of ../myapt mounted :ro (even on non-zero verifier exit) with top-level .env* files masked via /dev/null."
+          }
+        }
+      ]
+    },
+    "sandbox-containment-and-sec01": {
+      "description": "Anti-symlink path containment for sandboxes and --log-dir (outside repo, upstream, and /sandbox:rw), host 0700/0600 log isolation, SEC-01 0600/0400 .env* check, and synthetic FAKE_TEST_ONLY_* markers (SEC-06).",
+      "nodes": [
+        "lab-orchestrator",
+        "disposable-sandbox",
+        "upstream-myapt"
+      ],
+      "relationships": [
+        "rel-orch-sandbox",
+        "rel-orch-upstream"
+      ],
+      "requirements": [
+        {
+          "requirement-url": "https://calm.finos.org/release/1.2/meta/control-requirement.json",
+          "config": {
+            "control-id": "myapt-lab:sandbox-containment-and-sec01",
+            "name": "Sandbox Path Containment & SEC-01/SEC-06 Hygiene",
+            "description": "Enforce strict non-symlink containment for disposable sandboxes and host logs outside /sandbox:rw, fail closed on insecure top-level .env* modes, and restrict fixtures to FAKE_TEST_ONLY_* markers."
           }
         }
       ]
