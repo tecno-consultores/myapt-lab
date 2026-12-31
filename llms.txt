@@ -1,6 +1,11 @@
 # myapt-lab
-> QA-11X v3.24 Ground-Truth Laboratory for myapt (Zero-Footprint, Rule Zero, 35 Scenarios).
+> QA-11X v3.30 Ground-Truth Laboratory for `myapt` (Zero-Footprint, Rule Zero, 35 Scenarios across Groups A–F).
 
-- Entry: `./harness/run-lab.sh --json all && ./harness/run-lab.sh clean`
-- Architecture: `architecture/myapt-lab.calm.json`
-- Target: `../myapt` (mounted `:ro`, verified unchanged via SHA-256 before/after)
+- Primary entry: `./harness/run-lab.sh --json all && ./harness/run-lab.sh clean`
+- Commands: `all`, `scenario <name>`, `sandbox [--scenario <name>]`, `clean`, `help` (flags: `--json`, `-q|--quiet`, `--tail <N>`, `--log-dir <dir>`)
+- Exit codes: `0` PASS | `1` FAIL (scenario / SEC-01 / Zero-Footprint) | `2` CLI / Rule Zero error
+- JSON contract: minified, `0` ANSI, `<= 2048 B` PASS, `<= 8192 B` FAIL; host `0600` logs stored outside `/sandbox:rw`
+- Makefile targets (serialized, non-root offline Docker): `qa-shell-lint`, `qa-py-lint`, `qa-selftest`, `qa-ci`, `all`, `scenario SCENARIO=<name>`, `sandbox`, `clean`
+- Env overrides: `LAB_UPSTREAM_DIR` (default `../myapt`), `SANDBOX_DIR` (default `/tmp/myapt-lab-sandbox`), `QA_PYTHON_IMAGE` (`@sha256:` pinned), `QA_MAX_CONCURRENT_CONTAINERS=1`
+- Target invariant: `../myapt` mounted `:ro`, top-level `.env*` verified `0600`/`0400` and `/dev/null`-masked, byte-identical pre/post `LC_ALL=C` SHA-256 (including on verifier failure)
+- Docs: `README.md`, `TESTING.md`, `SECURITY.md`, `AGENTS.md`, `CHANGELOG.md`, `architecture/myapt-lab.calm.json`

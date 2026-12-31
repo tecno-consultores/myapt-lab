@@ -55,11 +55,14 @@ json_escape() {
   s="${s//$'\n'/\\n}"
   s="${s//$'\r'/}"
   s="${s//$'\t'/\\t}"
-  printf '%s' "${s}"
+  printf '%s' "${s}" | LC_ALL=C tr -d '\000-\010\013\014\016-\037\177'
 }
 
 strip_ansi() {
-  sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g'
+  sed -E \
+    -e $'s/\x1b\\][^\x07\x1b]*(\x07|\x1b\\\\)//g' \
+    -e $'s/\x1b\\[[0-9;?]*[ -/]*[@-~]//g' \
+    -e $'s/\x1b[@-Z\\\\-_]//g'
 }
 
 emit_error_json() {
@@ -100,10 +103,14 @@ assert_rule_zero() {
   fi
   local envf
   for envf in "${UPSTREAM_ABS}"/.env*; do
-    [ -e "${envf}" ] || continue
+    [ -e "${envf}" ] || [ -L "${envf}" ] || continue
     case "$(basename "${envf}")" in
       *.example | *.sample | *.template) continue ;;
     esac
+    if [ -L "${envf}" ] || [ ! -f "${envf}" ]; then
+      echo "ERROR [SEC-01]: Upstream secret entry '${envf}' must be a regular file (symlink/dir refused)." >&2
+      return 1
+    fi
     local mode
     mode="$(stat -c '%a' "${envf}" 2>/dev/null || echo '777')"
     case "${mode}" in
@@ -133,7 +140,7 @@ run_verifier() {
   local -a env_masks=()
   local envf
   for envf in "${UPSTREAM_ABS}"/.env*; do
-    [ -e "${envf}" ] || continue
+    [ -f "${envf}" ] && [ ! -L "${envf}" ] || continue
     case "$(basename "${envf}")" in
       *.example | *.sample | *.template) continue ;;
     esac
@@ -250,8 +257,8 @@ dispatch() {
       fi
       ;;
     scenario)
-      if [ "${#CMD_ARGS[@]}" -ne 1 ]; then
-        echo "ERROR: scenario requires exactly 1 scenario name" >&2
+      if [ "${#CMD_ARGS[@]}" -ne 1 ] || [ -z "${CMD_ARGS[0]}" ]; then
+        echo "ERROR: scenario requires exactly 1 non-empty scenario name" >&2
         return 2
       fi
       assert_rule_zero || return $?
@@ -286,7 +293,7 @@ dispatch() {
 
 if [ "${CMD}" = "help" ] || [ "${CMD}" = "-h" ] || [ "${CMD}" = "--help" ]; then
   if [ "${JSON_MODE}" -eq 1 ]; then
-    printf '{"schema_version":"1.0.0","tool":"%s","ok":true,"status":"PASS","command":"help","exit_code":0,"commands":["sandbox","scenario","all","clean","help"]}\n' "${LAB_NAME}"
+    printf '{"schema_version":"1.0.0","tool":"%s","ok":true,"status":"PASS","command":"help","exit_code":0,"duration_seconds":%d,"commands":["sandbox","scenario","all","clean","help"]}\n' "${LAB_NAME}" "${SECONDS}"
     exit 0
   fi
   usage
@@ -379,7 +386,7 @@ if [ "${RUN_RC}" -eq 0 ]; then
   exit 0
 fi
 
-RAW_TAIL="$(tail -n "${TAIL_LINES}" "${LOG_FILE}" | strip_ansi | tail -c 3500)"
+RAW_TAIL="$(tail -n "${TAIL_LINES}" "${LOG_FILE}" | strip_ansi | tail -c 4500)"
 if [ "${JSON_MODE}" -eq 1 ]; then
   ESC_CMD="$(json_escape "${CMD}")"
   ESC_LOG="$(json_escape "${LOG_FILE}")"
@@ -387,7 +394,9 @@ if [ "${JSON_MODE}" -eq 1 ]; then
   FAIL_PREFIX="$(printf '{"schema_version":"1.0.0","tool":"%s","ok":false,"status":"FAIL","command":"%s","exit_code":%d,"duration_seconds":%d,"summary":"%s failed (exit %d)","log_path":"%s","tail":"' \
     "${LAB_NAME}" "${ESC_CMD}" "${RUN_RC}" "${SECONDS}" "${ESC_CMD}" "${RUN_RC}" "${ESC_LOG}")"
   FAIL_SUFFIX='"}'
-  MAX_TAIL_BYTES=$((8192 - ${#FAIL_PREFIX} - ${#FAIL_SUFFIX} - 1))
+  FAIL_PREFIX_BYTES="$(printf '%s' "${FAIL_PREFIX}" | wc -c)"
+  FAIL_SUFFIX_BYTES="$(printf '%s' "${FAIL_SUFFIX}" | wc -c)"
+  MAX_TAIL_BYTES=$((8192 - FAIL_PREFIX_BYTES - FAIL_SUFFIX_BYTES - 1))
   if [ "${MAX_TAIL_BYTES}" -lt 0 ]; then
     MAX_TAIL_BYTES=0
   fi

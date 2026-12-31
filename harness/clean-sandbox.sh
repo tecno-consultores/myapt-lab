@@ -5,7 +5,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LAB_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-LAB_NAME="$(basename "${LAB_ROOT}")"
+LAB_NAME="myapt-lab"
 DEST="/tmp/${LAB_NAME}-sandbox"
 
 while [ "$#" -gt 0 ]; do

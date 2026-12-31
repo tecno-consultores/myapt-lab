@@ -329,6 +329,12 @@ def a06_byte_capping_truncated() -> None:
     doc = json.loads(out)
     assert doc["data"].get("truncated") is True
 
+    proc = _run_cli(["capabilities", "--json", "--max-bytes", "260"])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    raw_cli = proc.stdout.strip().encode("utf-8")
+    assert len(raw_cli) <= 260, f"CLI --max-bytes exceeded 260B: {len(raw_cli)}"
+    assert json.loads(proc.stdout)["data"].get("truncated") is True
+
 
 # ---------------------------------------------------------------------------
 # Group B: Config, Input & Anti-SSRF Hardening (6 scenarios)
@@ -1108,7 +1114,7 @@ def e05_hostgrid_day2_gate() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Group F: Real APT Offline, Logs & agent-init (4 scenarios)
+# Group F: Real APT Offline, Logs & agent-init (7 scenarios)
 # ---------------------------------------------------------------------------
 def _build_local_offline_repo(
     work_dir: Path, pkg_name: str = "lab-app"
@@ -1511,8 +1517,23 @@ def f06_hold_guardrails_readonly_nonroot_hostgrid() -> None:
     assert p_override.returncode == int(ExitCode.GUARDRAIL_BLOCKED)
     assert json.loads(p_override.stdout)["data"]["guardrail"] == "root_required"
 
-    p_inj = _run_cli(["hold", "--", "-oBad=1", "--json"])
+    p_inj = _run_cli(["hold", "--json", "--", "-oBad=1"])
     assert p_inj.returncode == int(ExitCode.USAGE_ERROR)
+    inj_doc = json.loads(p_inj.stdout)
+    assert inj_doc["ok"] is False
+    assert inj_doc["data"].get("invalid_package") == "-oBad=1"
+
+
+def _assert_deb822_written(res: dict[str, Any], expected_suite: str) -> None:
+    src_path = Path(res["sources_file"])
+    key_path = Path(res["keyring_file"])
+    assert src_path.is_file() and key_path.is_file()
+    assert (src_path.stat().st_mode & 0o777) == 0o644
+    assert (key_path.stat().st_mode & 0o777) == 0o644
+    deb822 = src_path.read_text(encoding="utf-8")
+    assert f"Suites: {expected_suite}" in deb822
+    assert f"Signed-By: {key_path}" in deb822
+    assert "Trusted:" not in deb822
 
 
 def f07_trixie_and_resolute_ppa_matrix() -> None:
@@ -1530,8 +1551,13 @@ def f07_trixie_and_resolute_ppa_matrix() -> None:
     private_proxy_cfg = MyAptConfig(
         download=DownloadConfig(proxy="http://192.168.1.10:3142")
     )
+    probes: list[str] = []
     with _serve_http(
-        _PpaStubHandler, suites={"noble", "resolute"}, fpr=fpr, armor=armor, probes=[]
+        _PpaStubHandler,
+        suites={"noble", "resolute"},
+        fpr=fpr,
+        armor=armor,
+        probes=probes,
     ) as (url, _srv):
         trixie_env = RepoEnv(
             os_release_path=trixie_os,
@@ -1550,7 +1576,14 @@ def f07_trixie_and_resolute_ppa_matrix() -> None:
         assert trixie_res["suite"] == "noble"
         assert trixie_res["suite_source"] == "non_ubuntu_probe"
         assert trixie_res["fingerprint"] == fpr
+        assert [p.split("/dists/")[1].split("/")[0] for p in probes] == [
+            "focal",
+            "jammy",
+            "noble",
+        ]
+        _assert_deb822_written(trixie_res, "noble")
 
+        probes.clear()
         resolute_env = RepoEnv(
             os_release_path=resolute_os,
             sources_list_path=base / "resolute.list",
@@ -1568,6 +1601,8 @@ def f07_trixie_and_resolute_ppa_matrix() -> None:
         assert resolute_res["suite"] == "resolute"
         assert resolute_res["suite_source"] == "ubuntu_autodetect"
         assert resolute_res["fingerprint"] == fpr
+        assert [p.split("/dists/")[1].split("/")[0] for p in probes] == ["resolute"]
+        _assert_deb822_written(resolute_res, "resolute")
 
 
 SCENARIOS: list[tuple[str, Callable[[], None]]] = [
@@ -1632,17 +1667,16 @@ def _validate_manifest(manifest: Path, scenario_name: str) -> None:
 
 
 def _select_scenarios(args: list[str]) -> list[tuple[str, Callable[[], None]]] | None:
-    if not args or args == ["--all"]:
+    if args in ([], ["--all"]):
         return SCENARIOS
-    if len(args) != 2 or args[0] != "--scenario":
-        print(f"Invalid arguments: {' '.join(args)}", file=sys.stderr)
-        return None
-    by_name = dict(SCENARIOS)
-    fn = by_name.get(args[1])
-    if fn is None:
+    if len(args) == 2 and args[0] == "--scenario":
+        fn = dict(SCENARIOS).get(args[1])
+        if fn is not None:
+            return [(args[1], fn)]
         print(f"Unknown scenario: {args[1]}", file=sys.stderr)
         return None
-    return [(args[1], fn)]
+    print(f"Invalid arguments: {' '.join(args)}", file=sys.stderr)
+    return None
 
 
 def main() -> int:

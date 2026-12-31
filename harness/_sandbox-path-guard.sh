@@ -9,7 +9,7 @@ resolve_and_validate_sandbox_dest() {
   local out_var="$3"
   local label="${4:-sandbox destination}"
 
-  if [ -z "${raw}" ] || [[ "${raw}" == *$'\n'* ]] || [[ "${raw}" != /* ]] || [[ "${raw}" == *".."* ]] || [[ "${raw}" == *"/./"* ]] || [[ "${raw}" == *"/." ]]; then
+  if [ -z "${raw}" ] || [[ "${raw}" == *[[:cntrl:]]* ]] || [[ "${raw}" != /* ]] || [[ "${raw}" == *".."* ]] || [[ "${raw}" == *"/./"* ]] || [[ "${raw}" == *"/." ]]; then
     echo "ERROR: Refusing unsafe ${label}: '${raw}'" >&2
     return 1
   fi
@@ -115,7 +115,7 @@ resolve_and_validate_log_dir() {
   local out_var="$4"
   local sandbox_abs="${5:-}"
 
-  if [ -z "${raw}" ] || [[ "${raw}" == *$'\n'* ]] || [[ "${raw}" == *$'\r'* ]] || [[ "${raw}" != /* ]] || [[ "${raw}" == *".."* ]] || [[ "${raw}" == *"/./"* ]] || [[ "${raw}" == *"/." ]]; then
+  if [ -z "${raw}" ] || [[ "${raw}" == *[[:cntrl:]]* ]] || [[ "${raw}" != /* ]] || [[ "${raw}" == *".."* ]] || [[ "${raw}" == *"/./"* ]] || [[ "${raw}" == *"/." ]]; then
     echo "ERROR: Refusing unsafe --log-dir: '${raw}'" >&2
     return 2
   fi
@@ -174,6 +174,10 @@ resolve_and_validate_log_dir() {
   done
   if [ -e "${norm}" ] && [ ! -d "${norm}" ]; then
     echo "ERROR: --log-dir target exists and is not a directory: '${norm}'" >&2
+    return 2
+  fi
+  if [ ! -d "${probe}" ]; then
+    echo "ERROR: --log-dir ancestor is not a directory: '${probe}'" >&2
     return 2
   fi
   local canon_probe

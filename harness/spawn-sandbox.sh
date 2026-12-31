@@ -5,10 +5,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LAB_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-LAB_NAME="$(basename "${LAB_ROOT}")"
+LAB_NAME="myapt-lab"
 SCENARIOS_ROOT="${LAB_ROOT}/scenarios"
 DEST="/tmp/${LAB_NAME}-sandbox"
 SELECTED_SCENARIO=""
+SCENARIO_ARG_SET=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -26,6 +27,7 @@ while [ "$#" -gt 0 ]; do
         exit 2
       }
       SELECTED_SCENARIO="$2"
+      SCENARIO_ARG_SET=1
       shift 2
       ;;
     -h | --help)
@@ -63,9 +65,13 @@ spawn_one() {
   validate_scenario_name "${name}"
   local src="${SCENARIOS_ROOT}/${name}"
   local dst="${NORM_DEST}/${name}"
+  [ ! -L "${src}" ] || {
+    echo "ERROR: Refusing symlink scenario directory: '${name}'" >&2
+    exit 2
+  }
   [ -d "${src}" ] || {
     echo "ERROR: Scenario not found: '${name}'" >&2
-    exit 1
+    exit 2
   }
   [ -f "${src}/expected-findings.json" ] || {
     echo "ERROR: Missing expected-findings.json in '${name}'" >&2
@@ -76,12 +82,16 @@ spawn_one() {
   cp -a "${src}/." "${dst}/"
 }
 
-if [ -n "${SELECTED_SCENARIO}" ]; then
+if [ "${SCENARIO_ARG_SET}" -eq 1 ]; then
   spawn_one "${SELECTED_SCENARIO}"
   echo "Spawned scenario '${SELECTED_SCENARIO}' into ${NORM_DEST}"
 else
   count=0
   for d in "${SCENARIOS_ROOT}"/*; do
+    if [ -L "${d}" ]; then
+      echo "ERROR: Refusing symlink scenario directory: '$(basename "${d}")'" >&2
+      exit 2
+    fi
     [ -d "${d}" ] || continue
     spawn_one "$(basename "${d}")"
     count=$((count + 1))

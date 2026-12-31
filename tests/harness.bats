@@ -29,6 +29,7 @@ teardown() {
   [ "${status}" -eq 0 ]
   [[ "${output}" == *'"ok":true'* ]]
   [[ "${output}" == *'"command":"help"'* ]]
+  [[ "${output}" == *'"duration_seconds":'* ]]
   ! [[ "${output}" =~ $'\x1b' ]]
 }
 
@@ -66,7 +67,8 @@ teardown() {
 
 @test "unsafe --log-dir targets (repo root, upstream, sandbox, /tmp, relative, symlink) reject with exit 2" {
   ln -s "${TEST_LOGS}" "${TEST_TMP}/sym-logs"
-  for bad_dir in "${TEST_LAB}/in-repo" "${TEST_UPSTREAM}/in-up" "${TEST_SANDBOX}/inside-sb" "/tmp" "relative/dir" "${TEST_TMP}/sym-logs"; do
+  printf 'regular-file\n' >"${TEST_TMP}/not-a-dir"
+  for bad_dir in "${TEST_LAB}/in-repo" "${TEST_UPSTREAM}/in-up" "${TEST_SANDBOX}/inside-sb" "/tmp" "relative/dir" "${TEST_TMP}/sym-logs" "${TEST_TMP}/not-a-dir/sub"; do
     run env LAB_UPSTREAM_DIR="${TEST_UPSTREAM}" SANDBOX_DIR="${TEST_SANDBOX}" \
       "${TEST_LAB}/harness/run-lab.sh" --json --log-dir "${bad_dir}" all
     [ "${status}" -eq 2 ]
@@ -111,13 +113,65 @@ EOF
   [[ "${output}" != *"\"log_path\":\"${TEST_SANDBOX}"* ]]
 }
 
-@test "SEC-01 blocks world-readable .env (0644) in upstream repo" {
+@test "SEC-01 blocks world-readable .env (0644), dangling .env* symlink, and .env* directory" {
   printf 'FAKE_TEST_ONLY_KEY=1\n' >"${TEST_UPSTREAM}/.env"
   chmod 0644 "${TEST_UPSTREAM}/.env"
   run env LAB_UPSTREAM_DIR="${TEST_UPSTREAM}" SANDBOX_DIR="${TEST_SANDBOX}" \
     "${TEST_LAB}/harness/run-lab.sh" --json all
   [ "${status}" -eq 1 ]
   [[ "${output}" == *'SEC-01'* ]]
+  rm -f "${TEST_UPSTREAM}/.env"
+
+  ln -s /nonexistent-secret-target "${TEST_UPSTREAM}/.env.local"
+  run env LAB_UPSTREAM_DIR="${TEST_UPSTREAM}" SANDBOX_DIR="${TEST_SANDBOX}" \
+    "${TEST_LAB}/harness/run-lab.sh" --json all
+  [ "${status}" -eq 1 ]
+  [[ "${output}" == *'SEC-01'* ]]
+  rm -f "${TEST_UPSTREAM}/.env.local"
+
+  mkdir -p "${TEST_UPSTREAM}/.env.dir"
+  chmod 0600 "${TEST_UPSTREAM}/.env.dir"
+  run env LAB_UPSTREAM_DIR="${TEST_UPSTREAM}" SANDBOX_DIR="${TEST_SANDBOX}" \
+    "${TEST_LAB}/harness/run-lab.sh" --json all
+  [ "${status}" -eq 1 ]
+  [[ "${output}" == *'SEC-01'* ]]
+  chmod 0700 "${TEST_UPSTREAM}/.env.dir" && rmdir "${TEST_UPSTREAM}/.env.dir"
+}
+
+@test "spawn-sandbox.sh and clean-sandbox.sh enforce scenario, symlink, and dest guards" {
+  run "${TEST_LAB}/harness/spawn-sandbox.sh" --dest "${TEST_SANDBOX}" --scenario ""
+  [ "${status}" -eq 2 ]
+
+  run "${TEST_LAB}/harness/spawn-sandbox.sh" --dest "${TEST_SANDBOX}" --scenario nonexistent-scenario
+  [ "${status}" -eq 2 ]
+
+  run env LAB_UPSTREAM_DIR="${TEST_UPSTREAM}" SANDBOX_DIR="${TEST_SANDBOX}" \
+    "${TEST_LAB}/harness/run-lab.sh" --json scenario ""
+  [ "${status}" -eq 2 ]
+  [[ "${output}" == *'"exit_code":2'* ]]
+
+  ln -s "${TEST_LAB}/scenarios/01-demo" "${TEST_LAB}/scenarios/02-sym"
+  run "${TEST_LAB}/harness/spawn-sandbox.sh" --dest "${TEST_SANDBOX}" --scenario 02-sym
+  [ "${status}" -eq 2 ]
+  rm -f "${TEST_LAB}/scenarios/02-sym"
+
+  run "${TEST_LAB}/harness/spawn-sandbox.sh" --dest /tmp
+  [ "${status}" -eq 1 ]
+
+  run "${TEST_LAB}/harness/spawn-sandbox.sh" --dest "${TEST_SANDBOX}" --scenario 01-demo
+  [ "${status}" -eq 0 ]
+  [ -f "${TEST_SANDBOX}/01-demo/expected-findings.json" ]
+
+  run "${TEST_LAB}/harness/clean-sandbox.sh" --dest /tmp
+  [ "${status}" -eq 1 ]
+
+  run "${TEST_LAB}/harness/clean-sandbox.sh" --dest "${TEST_SANDBOX}"
+  [ "${status}" -eq 0 ]
+  [ ! -e "${TEST_SANDBOX}" ]
+
+  run "${TEST_LAB}/harness/clean-sandbox.sh" --dest "${TEST_SANDBOX}"
+  [ "${status}" -eq 0 ]
+  [[ "${output}" == *"already clean"* ]]
 }
 
 @test "Zero-Footprint SHA-256 detects upstream mutation and FAIL JSON stays <= 8192 bytes" {
@@ -136,11 +190,11 @@ EOF
   [ "${status}" -eq 1 ]
   [[ "${output}" == *'ZERO-FOOTPRINT'* ]]
 
-  # 2. Stub docker emitting 60 long ANSI-colored lines with quotes/backslashes stays strictly <= 8192 B
+  # 2. Stub docker emitting >8192B post-escape quotes/backslashes/ANSI/OSC/ctrl exercises ESC_TAIL truncation and stays valid JSON <= 8192 B
   cat <<'EOF' >"${fake_bin}/docker"
 #!/usr/bin/env bash
-for i in $(seq 1 60); do
-  printf '\033[31mLINE %02d "quoted" \\backslash\\ %s\033[0m\n' "$i" "$(head -c 300 /dev/zero | tr '\0' 'X')"
+for i in $(seq 1 40); do
+  printf '\033]0;title\007\033[?25l\033[31mLINE %02d \001\002 %s\033[0m\n' "$i" "$(head -c 250 /dev/zero | tr '\0' '\\' | sed 's/\\\\/\\"/g')"
 done
 exit 1
 EOF
@@ -150,7 +204,12 @@ EOF
     "${TEST_LAB}/harness/run-lab.sh" --json --log-dir "${TEST_LOGS}" all
   [ "${status}" -eq 1 ]
   ! [[ "${output}" =~ $'\x1b' ]]
+  ! [[ "${output}" =~ $'\x01' ]]
   local byte_len
   byte_len="$(printf '%s\n' "${output}" | wc -c)"
   [ "${byte_len}" -le 8192 ]
+  [ "${byte_len}" -gt 7000 ]
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s\n' "${output}" | jq -e '.ok == false and .exit_code == 1 and (.tail | type == "string")' >/dev/null
+  fi
 }
