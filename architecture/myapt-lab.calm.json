@@ -4,7 +4,7 @@
     {
       "qa-11x": {
         "standard": "QA-11X v3.30",
-        "version": "0.2.0",
+        "version": "0.2.1",
         "project": "myapt-lab",
         "tier": "enterprise",
         "owner": "Tecno Consultores"

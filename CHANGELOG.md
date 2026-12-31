@@ -6,6 +6,8 @@ All notable changes to **myapt-lab** are documented in this file (Keep a Changel
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-31
+
 ### Security
 - Hardened `harness/run-lab.sh`, `harness/_sandbox-path-guard.sh`, `harness/spawn-sandbox.sh`, and `harness/clean-sandbox.sh`: validated `--log-dir` (absolute, no control chars/`..`/symlinks/non-dir ancestors, outside `LAB_ROOT`, `UPSTREAM_ABS`, and `SANDBOX_ABS`, never `/`/`/tmp`/`$HOME`), enforced non-root `UID != 0` guard, moved default host runner logs outside container-writable `/sandbox:rw`, failed closed on dangling `.env*` symlinks and `.env*` directories under `SEC-01`, verified post-run Zero-Footprint SHA-256 even on verifier failure with `export LC_ALL=C`, restricted `sandbox`/`scenario` args (rejecting empty `--scenario ""` and unknown/symlinked scenarios with exit `2`), standardized `LAB_NAME="myapt-lab"`, validated `CMD` and `--tail` before log creation, created logs with `umask 077`, broadened ANSI/OSC/control-char sanitization, and enforced strict post-escape UTF-8 byte caps (`<= 2048 B` PASS, `<= 8192 B` FAIL) with `duration_seconds` across all JSON outputs.
 - Hardened Ground-Truth scenarios in `harness/verify-lab.py` against `myapt` Round 2 security contracts:
