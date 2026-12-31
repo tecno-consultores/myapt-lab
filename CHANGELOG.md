@@ -6,6 +6,11 @@ All notable changes to **myapt-lab** are documented in this file (Keep a Changel
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-31
+
+### Changed
+- Certified `myapt-lab` `v0.2.2` against `myapt` `v0.2.2` (`35/35` offline Ground-Truth scenarios + `8/8` BATS self-tests + CALM `4/5/3` `0.2.2`).
+
 ## [0.2.1] - 2026-12-31
 
 ### Security
